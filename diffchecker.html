@@ -326,7 +326,9 @@
 // The differ compares TeX units. A formatting command owns its argument, so
 // highlighting inside a heading, for example, cannot split off its closing brace.
 const command = /\\(?:[a-zA-Z@]+\*?|[^])/y;
-const word = /[\p{L}\p{N}\p{M}]+|\r\n|\s+|./uy;
+const word = /[\p{L}\p{N}\p{M}]+|\s+|./uy;
+const lexical = /[\p{L}\p{N}\p{M}]/u;
+const blankLine = /\n[\t ]*\r?\n|\r[\t ]*\r/;
 const textCommands = new Set(('part chapter section subsection subsubsection paragraph subparagraph title author caption footnote emph textrm textsf texttt textnormal textbf textmd textup textit textsl textsc underline mbox').split(' '));
 const secondTextArgument = new Set(['textcolor', 'colorbox', 'href', 'foreignlanguage']);
 const inlineCommands = /^(?:TeX|LaTeX|ldots|dots|ref|eqref|pageref|cite[a-zA-Z]*|url|&|%|#|_|\$|\{|\})$/;
@@ -466,7 +468,10 @@ function units(source) {
       kind = 'container'; key = 'container:{';
     } else {
       i += (at(word, source, i) || ch).length;
-      if (/\s/.test(ch)) kind = 'space';
+      if (/\s/.test(ch)) {
+        kind = blankLine.test(source.slice(start, i)) ? 'paragraph' : 'space';
+        if (kind === 'paragraph') key = 'paragraph';
+      }
       if ('{}&#^_$~'.includes(ch)) kind = 'control';
     }
     const raw = source.slice(start, i);
@@ -550,16 +555,72 @@ function comment(label, source) {
 
 const escapes = {'\\': '\\textbackslash{}', '{': '\\{', '}': '\\}', '%': '\\%', '$': '\\$', '#': '\\#', '_': '\\_', '&': '\\&', '~': '\\textasciitilde{}', '^': '\\textasciicircum{}'};
 function literalDeletion(source) {
-  return source.split(/(\s+)/u).map(s => !s || /^\s/u.test(s) ? s : `\\DiffCheckerDeleted{\\texttt{${s.replace(/[\\{}%$#_&~^]/g, ch => escapes[ch])}}}`).join('');
+  // A verbatim block is shown as literal text, with breakable highlighting
+  // across the spaces on each original line.
+  return source.split(/(\r\n|\r|\n)/).map(line => {
+    if (!line.trim()) return line;
+    const escaped = line.replace(/[\\{}%$#_&~^]/g, ch => escapes[ch]);
+    return '{\\ttfamily ' + markRun(escaped, 'Deleted') + '}';
+  }).join('');
+}
+
+// A whole inline formatting command can travel with its surrounding phrase.
+// Sectioning commands, notes, and commands with side effects stay independent.
+const inlineFormat = /^\\(?:emph|text(?:rm|sf|tt|normal|bf|md|up|it|sl|sc|color)|underline|mbox|colorbox|foreignlanguage|href)\b/;
+const simpleEscape = /^\\[&%#$_{}]$/;
+
+function inlineContainer(token) {
+  return token.kind === 'container' && (token.prefix === '{' || inlineFormat.test(token.prefix));
+}
+
+function phrasePart(token) {
+  if (token.kind === 'text' || token.kind === 'space' || token.raw === '~' || simpleEscape.test(token.raw)) return true;
+  return inlineContainer(token) && !blankLine.test(token.raw) && units(token.body).every(phrasePart);
+}
+
+function markRun(raw, name, markLeading = false, markTrailing = false) {
+  if (!raw) return '';
+  const first = raw.search(/\S/);
+  if (first < 0 && !(markLeading && markTrailing)) return raw;
+  const start = markLeading ? 0 : first;
+  const end = markTrailing ? raw.length : raw.trimEnd().length;
+  return raw.slice(0, start) + `\\DiffChecker${name}{${raw.slice(start, end)}}` + raw.slice(end);
+}
+
+function changedProse(tokens, side) {
+  let result = '', phrase = '', followsStyle = false;
+  function flush(beforeStyle = false) {
+    result += markRun(phrase, side, followsStyle, beforeStyle);
+    phrase = '';
+  }
+  for (const token of tokens) {
+    if (!phrasePart(token)) {
+      flush();
+      result += change(token, side);
+      followsStyle = false;
+    } else if (inlineContainer(token) && /\S\s+\S/.test(token.body) && !/^\\(?:mbox|underline|colorbox)\b/.test(token.prefix)) {
+      // A long styled argument needs line-breaks inside its own style scope.
+      // The adjoining changed spaces stay colored through the scope change.
+      flush(true);
+      result += change(token, side);
+      followsStyle = true;
+    } else {
+      // Spaces between a formatting command and its argument are legal TeX.
+      // Protect the complete command from word splitting in a change macro.
+      phrase += inlineContainer(token) && /\s/.test(token.prefix) ? '{' + token.raw + '}' : token.raw;
+    }
+  }
+  flush();
+  return result;
 }
 
 function change(token, side) {
   const {raw, kind, body} = token;
   const deleted = side === 'Deleted';
-  const mark = text => `\\DiffChecker${side}{${text}}`;
-  if (kind === 'space') return raw;
+  const mark = text => `\\DiffChecker${side}Box{${text}}`;
+  if (kind === 'paragraph' || kind === 'space') return raw;
   if (kind === 'container') {
-    const content = units(body).map(child => change(child, side)).join('');
+    const content = changedProse(units(body), side);
     // Removed sectioning/footnote commands must not add numbers or TOC entries.
     return deleted && /^\\(?:part|chapter|(?:sub)*section|paragraph|caption|footnote)\b/.test(token.prefix) ? content : token.prefix + content + token.suffix;
   }
@@ -639,8 +700,10 @@ function diffMath(left, right) {
     const old = a[i], next = b[i];
     if (old.kind !== next.kind) return null;
     if (old.kind === 'run') {
-      const mark = (atom, side) => /^\s+$/.test(atom.raw) ? atom.raw : `\\DiffCheckerMath${side}{${atom.raw}}`;
-      result.push(renderDiff(old.atoms, next.atoms, mark, (_, matched) => matched.raw));
+      const anchor = atom => lexical.test(atom.raw) || /^[=<>]$/.test(atom.raw);
+      const mark = (atoms, side) => markRun(atoms.map(atom => atom.raw).join(''), 'Math' + side);
+      const pairs = anchorPairs(old.atoms, next.atoms, anchor);
+      result.push(renderDiff(old.atoms, next.atoms, pairs, mark, (_, matched) => matched.raw));
     } else if (old.raw === next.raw) {
       result.push(next.raw);
     } else {
@@ -702,24 +765,79 @@ function diffAlignment(left, right) {
   return result.join('');
 }
 
-function renderDiff(a, b, changed, matched) {
-  const pairs = matches(a, b);
+// Match vocabulary and TeX structures first. A space or comma in the middle
+// of two unrelated phrases should not turn one substitution into four edits.
+// Shared separators next to a real match can still be copied byte for byte.
+function anchorPairs(a, b, isAnchor, key = token => token.key) {
+  const anchors = tokens => tokens.flatMap((token, index) => isAnchor(token) ? [{key: key(token), index}] : []);
+  const left = anchors(a), right = anchors(b);
+  return matches(left, right).map(([i, j]) => [left[i].index, right[j].index]);
+}
+
+function renderDiff(a, b, pairs, changed, matched) {
   pairs.push([a.length, b.length]);
   let i = 0, j = 0;
   const output = [];
   for (const [ai, bj] of pairs) {
-    while (i < ai) output.push(changed(a[i++], 'Deleted'));
-    while (j < bj) output.push(changed(b[j++], 'Added'));
+    while (i < ai && j < bj && a[i].raw === b[j].raw) { output.push(b[j++].raw); i++; }
+    let endA = ai, endB = bj;
+    while (i < endA && j < endB && a[endA - 1].raw === b[endB - 1].raw) { endA--; endB--; }
+    if (endA === i + 1 && endB === j + 1 && a[i].key === b[j].key) {
+      // A lone edited formatting command can keep its original outer syntax.
+      output.push(matched(a[i], b[j]));
+    } else {
+      if (i < endA) output.push(changed(a.slice(i, endA), 'Deleted'));
+      if (j < endB) output.push(changed(b.slice(j, endB), 'Added'));
+    }
+    for (let k = endB; k < bj; k++) output.push(b[k].raw);
+    i = ai; j = bj;
     if (ai === a.length) break;
     output.push(matched(a[i++], b[j++]));
   }
   return output.join('');
 }
 
+function proseAnchor(token) {
+  if (token.kind === 'text') return lexical.test(token.raw);
+  return token.kind !== 'space' && token.raw !== '~' && !simpleEscape.test(token.raw);
+}
+
+function contentKeys(body) {
+  return units(body).flatMap(token => token.kind === 'container' ? contentKeys(token.body) : proseAnchor(token) ? [token.key] : []);
+}
+
+function sharedAnchor(old, next) {
+  // The spelling of \\emph alone is not a shared word. Its content can anchor
+  // an edit when it includes an actual common word or an identical TeX unit.
+  const keys = new Set(contentKeys(old.body));
+  return contentKeys(next.body).some(key => keys.has(key));
+}
+
+function prosePairs(a, b) {
+  // Repeated uses of the same style often have completely different content.
+  // Reserve all exact inline matches before pairing edited style arguments.
+  const exact = anchorPairs(a, b, proseAnchor, token => inlineContainer(token) ? 'inline:' + token.raw : token.key);
+  exact.push([a.length, b.length]);
+  const pairs = [];
+  let i = 0, j = 0;
+  for (const [ai, bj] of exact) {
+    if (i < ai && j < bj) {
+      const partial = anchorPairs(a.slice(i, ai), b.slice(j, bj), inlineContainer);
+      for (const [x, y] of partial) {
+        if (sharedAnchor(a[i + x], b[j + y])) pairs.push([i + x, j + y]);
+      }
+    }
+    if (ai < a.length) pairs.push([ai, bj]);
+    i = ai + 1; j = bj + 1;
+  }
+  return pairs;
+}
+
 function diffBody(left, right) {
   if (left === right) return right;
-  return renderDiff(units(left), units(right), change, (old, next) => {
-    if (old.raw === next.raw) return next.raw;
+  const a = units(left), b = units(right);
+  return renderDiff(a, b, prosePairs(a, b), changedProse, (old, next) => {
+    if (old.raw === next.raw || next.kind === 'paragraph') return next.raw;
     const compare = next.kind === 'container' ? diffBody : next.kind === 'alignment' ? diffAlignment : diffMath;
     const body = compare(old.body, next.body);
     return body === null ? change(old, 'Deleted') + change(next, 'Added') : next.prefix + body + next.suffix;
@@ -744,17 +862,45 @@ function definitions(deleted, added) {
 \definecolor{DiffCheckerDeletedColor}{HTML}{${deleted}}
 \definecolor{DiffCheckerAddedColor}{HTML}{${added}}
 \newsavebox{\DiffCheckerStrikeBox}
-\DeclareRobustCommand{\DiffCheckerDeleted}[1]{\begingroup\setlength{\fboxsep}{0pt}%
+\newsavebox{\DiffCheckerSpaceBox}
+\DeclareRobustCommand{\DiffCheckerDeletedBox}[1]{\begingroup\setlength{\fboxsep}{0pt}%
   \colorbox{DiffCheckerDeletedColor}{\color{${foreground(deleted)}}\sbox{\DiffCheckerStrikeBox}{#1}%
-    \rlap{\raisebox{.5ex}{\rule{\wd\DiffCheckerStrikeBox}{.08ex}}}\usebox{\DiffCheckerStrikeBox}}\endgroup}
-\DeclareRobustCommand{\DiffCheckerAdded}[1]{\begingroup\setlength{\fboxsep}{0pt}%
+    \usebox{\DiffCheckerStrikeBox}\llap{\raisebox{.5ex}{\rule{\wd\DiffCheckerStrikeBox}{.08ex}}}}\endgroup}
+\DeclareRobustCommand{\DiffCheckerAddedBox}[1]{\begingroup\setlength{\fboxsep}{0pt}%
   \colorbox{DiffCheckerAddedColor}{\color{${foreground(added)}}#1}\endgroup}
-\newcommand{\DiffCheckerOldMathStyle}[2]{\DiffCheckerDeleted{$\mathsurround=0pt #1#2$}}
-\newcommand{\DiffCheckerNewMathStyle}[2]{\DiffCheckerAdded{$\mathsurround=0pt #1#2$}}
+% A colored leader is ordinary interword glue: it stretches and disappears at a line break.
+\ExplSyntaxOn
+\seq_new:N \l__diffchecker_words_seq
+\cs_new_protected:Npn \DiffCheckerRun #1#2 {
+  \group_begin:
+  \leavevmode
+  \seq_set_split:Nnn \l__diffchecker_words_seq { ~ } {#2}
+  \int_compare:nNnT {\seq_count:N \l__diffchecker_words_seq} > {1} {
+    % One-point tiles overlap by half a point on either side to cover both edges.
+    \sbox{\DiffCheckerSpaceBox}{\kern-.5pt #1{\strut\kern2pt}\kern-.5pt}
+  }
+  \seq_map_indexed_inline:Nn \l__diffchecker_words_seq {
+    \int_compare:nNnT {##1} > {1} {
+      \cleaders\copy\DiffCheckerSpaceBox\hskip
+        \fontdimen2\font~plus~\fontdimen3\font~minus~\fontdimen4\font\relax
+    }
+    \tl_if_empty:nTF {##2} {
+      % Font commands may replace trailing glue when applying italic correction.
+      \int_compare:nNnT {##1} > {1} {\kern0pt}
+    } {#1{\strut ##2}}
+  }
+  \group_end:
+}
+\ExplSyntaxOff
+\DeclareRobustCommand{\DiffCheckerDeleted}[1]{\DiffCheckerRun\DiffCheckerDeletedBox{#1}}
+\DeclareRobustCommand{\DiffCheckerAdded}[1]{\DiffCheckerRun\DiffCheckerAddedBox{#1}}
+\newcommand{\DiffCheckerOldMathStyle}[2]{\DiffCheckerDeletedBox{$\mathsurround=0pt #1#2$}}
+\newcommand{\DiffCheckerNewMathStyle}[2]{\DiffCheckerAddedBox{$\mathsurround=0pt #1#2$}}
 \DeclareRobustCommand{\DiffCheckerMathDeleted}[1]{\mathpalette\DiffCheckerOldMathStyle{#1}}
 \DeclareRobustCommand{\DiffCheckerMathAdded}[1]{\mathpalette\DiffCheckerNewMathStyle{#1}}
 \ifdefined\pdfstringdefDisableCommands
   \pdfstringdefDisableCommands{\def\DiffCheckerDeleted#1{#1}\def\DiffCheckerAdded#1{#1}%
+    \def\DiffCheckerDeletedBox#1{#1}\def\DiffCheckerAddedBox#1{#1}%
     \def\DiffCheckerMathDeleted#1{#1}\def\DiffCheckerMathAdded#1{#1}}
 \fi
 `;
