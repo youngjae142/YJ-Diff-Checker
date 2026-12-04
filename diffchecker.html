@@ -308,7 +308,7 @@
             <ul>
                 <li><strong>Splitter (Resizer):</strong> You can drag the vertical divider between the two editors to adjust their widths.</li>
                 <li><strong>Undo/Redo:</strong> Reverts or reapplies your text edits inside the active panel.</li>
-                <li><strong>LaTeX Diff:</strong> Opens one TeX source comparing the two editors. Paste source into each pane or choose both .tex files from the Load menu. In the result tab, choose the deletion and addition colors, then copy the source or download the .tex file.</li>
+                <li><strong>LaTeX Diff:</strong> Opens one TeX source comparing the two editors and preserving the right pane’s physical line numbers. Paste source into each pane or choose both .tex files from the Load menu. In the result tab, choose the deletion and addition colors, then copy the source or download the .tex file.</li>
                 <li><strong>Prev/Next Change:</strong> Automatically scrolls to the next or previous highlighted text difference.</li>
                 <li><strong>Empty Line Highlight:</strong> Lines that are entirely empty or contain only spaces/tabs are highlighted in a hatched yellow pattern to help you manage formatting. You can toggle this feature On/Off using the toolbar button.</li>
             </ul>
@@ -341,8 +341,9 @@ function at(regex, source, index) {
 }
 
 function commentEnd(source, start) {
-  const end = source.indexOf('\n', start);
-  return end < 0 ? source.length : end + 1;
+  const eol = /\r\n|[\r\n]/g;
+  eol.lastIndex = start;
+  return eol.exec(source) ? eol.lastIndex : source.length;
 }
 
 function verbEnd(source, start) {
@@ -380,7 +381,7 @@ function argumentsAfter(source, start) {
   while (end < source.length) {
     let begin = end;
     while (begin < source.length && /\s/.test(source[begin])) begin++;
-    if (/\n[ \t\r]*\n/.test(source.slice(end, begin))) break;
+    if (blankLine.test(source.slice(end, begin))) break;
     if (source[begin] !== '[' && source[begin] !== '{') break;
     const next = afterGroup(source, begin);
     if (next === begin) break;
@@ -553,12 +554,28 @@ function comment(label, source) {
   return source.split(/\r\n|\r|\n/).map(line => `% ${label} ${line}\n`).join('');
 }
 
+// Old material may occupy space on a right-hand line but must never create a
+// physical line. Keep control words delimited when removing a TeX comment.
+function compactDeleted(source) {
+  if (!/[\r\n%]/.test(source)) return source;
+  let controlWord = false;
+  const pieces = source.match(/\\(?:[A-Za-z@]+|\r\n|[^])|%[^\r\n]*(?:\r\n?|\n)?|\r\n?|\n|[^\\%\r\n]+|\\/g) || [];
+  return pieces.map(piece => {
+    let text = piece;
+    if (piece[0] === '%') text = controlWord ? ' ' : '';
+    else if (piece[0] === '\r' || piece[0] === '\n') text = ' ';
+    else if (/^\\[\r\n]/.test(piece)) text = '\\ ';
+    controlWord = /^\\[A-Za-z@]+$/.test(piece);
+    return text;
+  }).join('');
+}
+
 const escapes = {'\\': '\\textbackslash{}', '{': '\\{', '}': '\\}', '%': '\\%', '$': '\\$', '#': '\\#', '_': '\\_', '&': '\\&', '~': '\\textasciitilde{}', '^': '\\textasciicircum{}'};
 function literalDeletion(source) {
   // A verbatim block is shown as literal text, with breakable highlighting
   // across the spaces on each original line.
-  return source.split(/(\r\n|\r|\n)/).map(line => {
-    if (!line.trim()) return line;
+  return source.split(/((?:\r\n|\r|\n)(?:[\t ]*(?:\r\n|\r|\n))*)/).map(line => {
+    if (!line.trim()) return blankLine.test(line) ? '\\par{}' : line;
     const escaped = line.replace(/[\\{}%$#_&~^]/g, ch => escapes[ch]);
     return '{\\ttfamily ' + markRun(escaped, 'Deleted') + '}';
   }).join('');
@@ -587,7 +604,7 @@ function markRun(raw, name, markLeading = false, markTrailing = false) {
   return raw.slice(0, start) + `\\DiffChecker${name}{${raw.slice(start, end)}}` + raw.slice(end);
 }
 
-function changedProse(tokens, side) {
+function changedProse(tokens, side, notes) {
   let result = '', phrase = '', followsStyle = false;
   function flush(beforeStyle = false) {
     result += markRun(phrase, side, followsStyle, beforeStyle);
@@ -596,13 +613,13 @@ function changedProse(tokens, side) {
   for (const token of tokens) {
     if (!phrasePart(token)) {
       flush();
-      result += change(token, side);
+      result += change(token, side, notes);
       followsStyle = false;
     } else if (inlineContainer(token) && /\S\s+\S/.test(token.body) && !/^\\(?:mbox|underline|colorbox)\b/.test(token.prefix)) {
       // A long styled argument needs line-breaks inside its own style scope.
       // The adjoining changed spaces stay colored through the scope change.
       flush(true);
-      result += change(token, side);
+      result += change(token, side, notes);
       followsStyle = true;
     } else {
       // Spaces between a formatting command and its argument are legal TeX.
@@ -614,28 +631,36 @@ function changedProse(tokens, side) {
   return result;
 }
 
-function change(token, side) {
+function change(token, side, notes) {
   const {raw, kind, body} = token;
   const deleted = side === 'Deleted';
   const mark = text => `\\DiffChecker${side}Box{${text}}`;
-  if (kind === 'paragraph' || kind === 'space') return raw;
+  if (kind === 'paragraph') return deleted ? '\\par{}' : raw;
+  if (kind === 'space') return raw;
   if (kind === 'container') {
-    const content = changedProse(units(body), side);
+    const content = changedProse(units(body), side, notes);
     // Removed sectioning/footnote commands must not add numbers or TOC entries.
     return deleted && /^\\(?:part|chapter|(?:sub)*section|paragraph|caption|footnote)\b/.test(token.prefix) ? content : token.prefix + content + token.suffix;
   }
   if (kind === 'block' || kind === 'alignment') {
-    return deleted ? literalDeletion(raw) : `\\begingroup\\color{DiffCheckerAddedColor}\n${raw}\n\\endgroup{}`;
+    if (deleted) return literalDeletion(raw);
+    // The environment itself supplies a group. The one-shot hook colors its
+    // contents without placing any tokens after a strict verbatim terminator.
+    const environment = /^\\begin\s*\{([^}]+)\}/.exec(raw)[1];
+    return `\\AddToHookNext{env/${environment}/begin}{\\color{DiffCheckerAddedColor}}${raw}`;
   }
-  if (kind === 'comment') return deleted ? comment('removed', raw.trimEnd()) : raw;
-  if (kind === 'control') return deleted ? comment('removed', raw) : comment('added', raw) + raw;
+  if (kind === 'comment' && !deleted) return raw;
+  if (kind === 'comment' || kind === 'control') {
+    notes.push(comment(deleted ? 'removed' : 'added', raw.trimEnd()));
+    return deleted ? '' : raw;
+  }
   if (kind === 'inlineMath' || kind === 'displayMath' || kind === 'equation') {
     // A label or alignment must stay in its native math environment. Use a
     // literal of its old source so deleted labels never execute a second time.
     if (!/\\(?:label|tag|begin|end)\b|%|&|\\\\/.test(body)) {
       if (kind === 'inlineMath') return mark(raw);
       const formula = mark(`\\ensuremath{\\displaystyle ${body}}`);
-      if (kind === 'equation' && !deleted) return raw.replace(body, () => formula);
+      if (kind === 'equation' && !deleted) return token.prefix + formula + token.suffix;
       return `\\[${formula}\\]`;
     }
   }
@@ -662,6 +687,7 @@ function mathParts(source) {
     if (ch === '{' || ch === '^' || ch === '_') {
       const script = ch !== '{';
       if (script) { i++; while (i < source.length && /\s/.test(source[i])) i++; }
+      const scriptPrefix = source.slice(start, i);
       let body;
       if (source[i] === '{') {
         const end = afterGroup(source, i);
@@ -673,7 +699,7 @@ function mathParts(source) {
         if (!atom || (atom.startsWith('\\') && !mathSymbols.test(atom))) return null;
         body = /^\d/.test(atom) ? atom[0] : atom; i += body.length;
       }
-      boundary({kind: ch, raw: source.slice(start, i), body});
+      boundary({kind: ch, raw: source.slice(start, i), body, prefix: scriptPrefix + '{'});
       continue;
     }
     const atom = at(mathAtom, source, i);
@@ -709,7 +735,7 @@ function diffMath(left, right) {
     } else {
       const body = diffMath(old.body, next.body);
       if (body === null) return null;
-      result.push((next.kind === '{' ? '' : next.kind) + '{' + body + '}');
+      result.push(next.prefix + body + '}');
     }
   }
   return result.join('');
@@ -778,21 +804,37 @@ function renderDiff(a, b, pairs, changed, matched) {
   pairs.push([a.length, b.length]);
   let i = 0, j = 0;
   const output = [];
+  let closingLine;
+  function rightText(text, token) {
+    const strict = token?.kind === 'block' && /^\\begin\s*\{(verbatim\*?|Verbatim|lstlisting|minted)\}/.exec(token.raw);
+    if (strict) {
+      // Verbatim readers consume the whole closing line. If a deletion lands
+      // there, schedule its typesetting after the block from the opening line.
+      closingLine = {slot: output.length, name: strict[1]};
+      output.push('');
+    } else if (closingLine && /[\r\n]/.test(text)) closingLine = undefined;
+    output.push(text);
+  }
   for (const [ai, bj] of pairs) {
-    while (i < ai && j < bj && a[i].raw === b[j].raw) { output.push(b[j++].raw); i++; }
+    while (i < ai && j < bj && a[i].raw === b[j].raw) { rightText(b[j].raw, b[j]); j++; i++; }
     let endA = ai, endB = bj;
     while (i < endA && j < endB && a[endA - 1].raw === b[endB - 1].raw) { endA--; endB--; }
     if (endA === i + 1 && endB === j + 1 && a[i].key === b[j].key) {
       // A lone edited formatting command can keep its original outer syntax.
-      output.push(matched(a[i], b[j]));
+      rightText(matched(a[i], b[j]), b[j]);
     } else {
-      if (i < endA) output.push(changed(a.slice(i, endA), 'Deleted'));
-      if (j < endB) output.push(changed(b.slice(j, endB), 'Added'));
+      if (i < endA) {
+        const removed = compactDeleted(changed(a.slice(i, endA), 'Deleted'));
+        if (closingLine && removed) {
+          output[closingLine.slot] += `\\AddToHookNext{env/${closingLine.name}/after}{${removed}}`;
+        } else output.push(removed);
+      }
+      if (j < endB) rightText(changed(b.slice(j, endB), 'Added'));
     }
-    for (let k = endB; k < bj; k++) output.push(b[k].raw);
+    for (let k = endB; k < bj; k++) rightText(b[k].raw, b[k]);
     i = ai; j = bj;
     if (ai === a.length) break;
-    output.push(matched(a[i++], b[j++]));
+    rightText(matched(a[i++], b[j]), b[j]); j++;
   }
   return output.join('');
 }
@@ -833,14 +875,15 @@ function prosePairs(a, b) {
   return pairs;
 }
 
-function diffBody(left, right) {
+function diffBody(left, right, notes = []) {
   if (left === right) return right;
   const a = units(left), b = units(right);
-  return renderDiff(a, b, prosePairs(a, b), changedProse, (old, next) => {
+  const changed = (tokens, side) => changedProse(tokens, side, notes);
+  return renderDiff(a, b, prosePairs(a, b), changed, (old, next) => {
     if (old.raw === next.raw || next.kind === 'paragraph') return next.raw;
     const compare = next.kind === 'container' ? diffBody : next.kind === 'alignment' ? diffAlignment : diffMath;
-    const body = compare(old.body, next.body);
-    return body === null ? change(old, 'Deleted') + change(next, 'Added') : next.prefix + body + next.suffix;
+    const body = compare(old.body, next.body, notes);
+    return body === null ? compactDeleted(change(old, 'Deleted', notes)) + change(next, 'Added', notes) : next.prefix + body + next.suffix;
   });
 }
 
@@ -857,7 +900,7 @@ function foreground(hex) {
 }
 
 function definitions(deleted, added) {
-  return String.raw`% LaTeX Diff highlighting
+  return compactPreamble(String.raw`% LaTeX Diff highlighting
 \usepackage{xcolor}
 \definecolor{DiffCheckerDeletedColor}{HTML}{${deleted}}
 \definecolor{DiffCheckerAddedColor}{HTML}{${added}}
@@ -903,18 +946,51 @@ function definitions(deleted, added) {
     \def\DiffCheckerDeletedBox#1{#1}\def\DiffCheckerAddedBox#1{#1}%
     \def\DiffCheckerMathDeleted#1{#1}\def\DiffCheckerMathAdded#1{#1}}
 \fi
-`;
+`);
+}
+
+// The generated preamble shares a physical line with \begin{document}. Only
+// generated boilerplate (or an inherited left preamble for a fragment) is folded.
+function compactPreamble(source) {
+  const result = [];
+  for (const raw of source.split(/\r\n|[\r\n]/)) {
+    const line = raw.trimStart();
+    if (!line || line.startsWith('%')) continue;
+    // An escaped percent is text. A double backslash followed by a percent
+    // starts a comment. Never let that comment swallow the next physical line.
+    const tokens = /\\(?:[A-Za-z@]+|.)|%/g;
+    let end = line.length, lastCommandEnd = -1;
+    for (const token of line.matchAll(tokens)) {
+      if (token[0] === '%') { end = token.index; break; }
+      if (/^\\[A-Za-z@]+$/.test(token[0])) lastCommandEnd = token.index + token[0].length;
+    }
+    result.push(line.slice(0, end));
+    // A control word retains its token boundary even when the source line
+    // ended with a comment, e.g. \TeX% followed by a word on the next line.
+    if (end === line.length || end === lastCommandEnd) result.push(' ');
+  }
+  return result.join('');
+}
+
+function inheritedPreamble(source) {
+  // Verbatim readers, catcode changes and blank-line paragraphs can depend on
+  // physical lines. TeX rereads this left preamble as a separate input stream.
+  const lineSensitive = /\\(?:catcode|endlinechar|obeylines|obeyspaces|verb\*?\b)|\\begin\s*\{|(?:\r\n|\r(?!\n)|\n)[ \t]*(?:\r\n|[\r\n])/;
+  if (!lineSensitive.test(source)) return compactPreamble(source);
+  const bytes = new TextEncoder().encode(source.replace(/\r\n?/g, '\n'));
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+  return String.raw`\ExplSyntaxOn\str_set_convert:Nnnn\l_tmpa_str{${hex}}{utf8/hex}{default}\cs_set_protected:Npx\DiffCheckerPreamble{\exp_not:N\tex_scantokens:D{\exp_not:V\l_tmpa_str}}\ExplSyntaxOff\DiffCheckerPreamble `;
 }
 
 function sourceChanges(left, right, section) {
   if (left === right) return '';
-  const lines = text => (text.match(/[^\n]*\n|[^\n]+$/g) || []).map(raw => ({key: raw, raw}));
+  const lines = text => (text.match(/[^\r\n]*(?:\r\n|[\r\n])|[^\r\n]+$/g) || []).map(raw => ({key: raw, raw}));
   const a = lines(left), b = lines(right), pairs = matches(a, b);
   pairs.push([a.length, b.length]);
   let i = 0, j = 0, result = '';
   for (const [ai, bj] of pairs) {
-    while (i < ai) result += comment(`${section} removed:`, a[i++].raw.replace(/\r?\n$/, ''));
-    while (j < bj) result += comment(`${section} added:`, b[j++].raw.replace(/\r?\n$/, ''));
+    while (i < ai) result += comment(`${section} removed:`, a[i++].raw.replace(/(?:\r\n|[\r\n])$/, ''));
+    while (j < bj) result += comment(`${section} added:`, b[j++].raw.replace(/(?:\r\n|[\r\n])$/, ''));
     i++; j++;
   }
   return result;
@@ -924,7 +1000,7 @@ function fragmentWrapper(left, right) {
   const contains = regex => regex.test(left) || regex.test(right);
   let preamble = '\\documentclass{article}\n\\usepackage{amsmath}\n';
   if (contains(/\p{Script=Hangul}/u)) {
-    preamble = '% !TeX program = xelatex\n' + preamble + String.raw`\def\DiffCheckerFont{}
+    preamble += String.raw`\def\DiffCheckerFont{}
 \newcommand{\DiffCheckerTryFont}[1]{\ifx\DiffCheckerFont\empty\IfFontExistsTF{#1}{\def\DiffCheckerFont{#1}}{}\fi}
 \IfFileExists{kotex.sty}{\usepackage{kotex}}{%
   \usepackage{iftex}
@@ -944,21 +1020,51 @@ function fragmentWrapper(left, right) {
 `;
   }
   if (contains(/\\(?:href|url)\b/)) preamble += '\\usepackage{hyperref}\n';
-  return {preamble, begin: '\\begin{document}', end: '\\end{document}\n'};
+  return preamble;
 }
 
-/** Generate one .tex document. Each supplied color is a six-digit HTML RGB value. */
+function leadingSourceLines(source) {
+  return source.match(/^(?:[ \t]*(?:%[^\r\n]*)?(?:\r\n|[\r\n]|$))*/)[0];
+}
+
+function syntheticEnd(body, newline) {
+  const tail = body.slice(Math.max(body.lastIndexOf('\n'), body.lastIndexOf('\r')) + 1);
+  // A comment consumes the rest of the line. Verbatim-like environments
+  // commonly require their closing command to occupy a line of its own.
+  const strictEnd = /\\end\s*\{(?:[a-z]*verbatim[a-z]*|lstlisting|minted|comment|filecontents)\*?\}\s*$/i;
+  const needsLine = strictEnd.test(tail) || units(tail).some(token => token.kind === 'comment');
+  return (needsLine ? newline : '') + '\\end{document}';
+}
+
+/** Generate a standalone .tex file using the right input's physical source lines. */
 function buildLatexDiff(left, right, {deletedColor, addedColor} = {}) {
   const original = splitDocument(left), revised = left === right ? original : splitDocument(right);
   if (left === right && revised.begin) return right;
-  const base = revised.begin ? revised : original.begin ? original : fragmentWrapper(left, right);
-  const bothDocs = original.begin && revised.begin;
+  const newline = right.match(/\r\n|[\r\n]/)?.[0] || '\n';
   const markup = left === right ? '' : definitions(hexColor(deletedColor, 'FECACA'), hexColor(addedColor, 'BBF7D0'));
-  const notes = bothDocs ? sourceChanges(original.preamble, revised.preamble, 'preamble') + sourceChanges(original.end, revised.end, 'trailer') : '';
-  const preamble = base.preamble + (base.preamble.endsWith('\n') ? '' : '\n') + notes + markup;
-  const body = diffBody(original.body, revised.body);
-  const lead = base.begin && (original.begin || revised.begin) ? '' : '\n';
-  return preamble + base.begin + lead + body + (body.endsWith('\n') ? '' : '\n') + base.end;
+  const notes = [];
+  if (original.begin && revised.begin) {
+    notes.push(sourceChanges(original.preamble, revised.preamble, 'preamble'), sourceChanges(original.end, revised.end, 'trailer'));
+  }
+  let document;
+  if (revised.begin) {
+    // splitDocument supplies an end marker for an incomplete right document.
+    const missingEnd = revised.preamble.length + revised.begin.length + revised.body.length === right.length;
+    const body = diffBody(original.body, revised.body, notes);
+    document = revised.preamble + markup + revised.begin + body + (missingEnd ? syntheticEnd(body, newline) : revised.end);
+  } else {
+    // Align leading editor directives before diffing. Left-only material may
+    // otherwise be emitted before the right's first-line engine directive.
+    const leading = leadingSourceLines(revised.body);
+    const oldLeading = leadingSourceLines(original.body);
+    if (oldLeading.includes('%')) notes.push(sourceChanges(oldLeading, leading, 'leading source'));
+    const body = diffBody(original.body.slice(oldLeading.length), revised.body.slice(leading.length), notes);
+    const separator = leading && !/[\r\n]$/.test(leading) ? newline : '';
+    const preamble = original.begin ? inheritedPreamble(original.preamble) : compactPreamble(fragmentWrapper(left, right));
+    document = leading + separator + preamble + markup + '\\begin{document}' + body + syntheticEnd(body, newline);
+  }
+  const annotations = notes.join('').replace(/\r\n|[\r\n]/g, newline);
+  return annotations ? document + (/[\r\n]$/.test(document) ? '' : newline) + annotations : document;
 }
 
 // Explicit RGB values keep the dropdown and the exported xcolor definitions in sync.
