@@ -1045,7 +1045,7 @@ function renderLatexDiff(left, right) {
   const main = element('main');
   const toolbar = element('div');
   toolbar.className = 'toolbar';
-  function addPicker(caption, initialColor) {
+  function addPicker(caption, defaultColor, storageKey) {
     const label = element('label', caption);
     const row = element('span');
     row.className = 'picker';
@@ -1058,17 +1058,37 @@ function renderLatexDiff(left, right) {
       option.value = hex;
       select.append(option);
     }
-    select.value = initialColor;
+    function savedColor() {
+      try {
+        const saved = localStorage.getItem(storageKey);
+        if (colors.some(([hex]) => hex === saved)) return saved;
+      } catch { /* Storage may be unavailable in this browser context. */ }
+      return defaultColor;
+    }
     function paintSwatch() { swatch.style.backgroundColor = '#' + select.value; }
+    select.value = savedColor();
     paintSwatch();
-    select.addEventListener('change', paintSwatch);
+    select.addEventListener('change', () => {
+      try { localStorage.setItem(storageKey, select.value); }
+      catch { /* Keep the selection usable in this tab when saving is blocked. */ }
+      paintSwatch();
+      refresh();
+    });
+    window.addEventListener('storage', event => {
+      if (event.key !== storageKey && event.key !== null) return;
+      const latest = savedColor();
+      if (select.value === latest) return;
+      select.value = latest;
+      paintSwatch();
+      refresh();
+    });
     row.append(swatch, select);
     label.append(row);
     toolbar.append(label);
     return select;
   }
-  const deleted = addPicker('Deletion color (left)', 'D02020');
-  const added = addPicker('Addition color (right)', '1756C1');
+  const deleted = addPicker('Deletion color (left)', 'D02020', 'diffLatexDeletedColor_v1');
+  const added = addPicker('Addition color (right)', '1756C1', 'diffLatexAddedColor_v1');
   const actions = element('div');
   actions.className = 'actions';
   const download = element('button', 'Download .tex');
@@ -1093,8 +1113,6 @@ function renderLatexDiff(left, right) {
     source.scrollTop = top;
     status.textContent = '';
   }
-  deleted.addEventListener('change', refresh);
-  added.addEventListener('change', refresh);
   download.addEventListener('click', () => {
     const url = URL.createObjectURL(new Blob([source.value], { type: 'application/x-tex;charset=utf-8' }));
     const link = element('a');
