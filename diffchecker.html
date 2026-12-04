@@ -15,6 +15,13 @@
         /* Save Status Indicator relocated to top bar */
         #save-status { margin-left: 10px; font-size: 12px; font-weight: bold; min-width: 80px; transition: color 0.3s; }
 
+        #latex-diff-status:not(:empty) { margin-left: 10px; }
+        #latex-diff:disabled { opacity: 0.6; cursor: wait; }
+
+        #latex-files { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 12px 0; padding: 8px 12px; border: 1px solid #adb5bd; border-radius: 4px; font-size: 13px; }
+        #latex-files label { display: grid; gap: 4px; }
+        #latex-import-status:not(:empty) { flex-basis: 100%; }
+
         /* Toolbar Styles (Responsive) */
         #toolbar { 
             min-height: 40px; 
@@ -178,6 +185,7 @@
 <body>
     <div id="file-path-bar">
         📁 Current File: <span id="file-name-display">diff_backup.txt</span>
+        <span id="latex-diff-status" role="status"></span>
         <span id="save-status">Unsaved ⚠️</span>
     </div>
 
@@ -218,6 +226,7 @@
 
         <div class="btn-separator"></div>
 
+        <button class="btn" id="latex-diff" type="button" title="Open a LaTeX diff in a new tab" disabled>LaTeX Diff</button>
         <button class="btn" onclick="navigateDiff('prev')" title="Previous Diff">⬆️</button>
         <button class="btn" onclick="navigateDiff('next')" title="Next Diff">⬇️</button>
         <button class="btn" id="dark-mode-toggle" onclick="toggleDarkMode()" title="Toggle Dark Mode"></button>
@@ -251,6 +260,13 @@
             <span id="custom-folder-display" style="font-size: 12px; color: #6c757d; font-weight: bold;">Default path: Not Set</span>
             <button class="btn" onclick="setCustomFolder()" style="font-size: 12px; padding: 4px 8px;">📁 Set Folder</button>
         </div>
+
+        <fieldset id="latex-files">
+            <legend>Compare LaTeX files</legend>
+            <label>Left (original) <input id="latex-left-file" type="file" accept=".tex" disabled></label>
+            <label>Right (modified) <input id="latex-right-file" type="file" accept=".tex" disabled></label>
+            <span role="status" id="latex-import-status"></span>
+        </fieldset>
 
         <input type="file" id="file-input" accept=".txt" style="display: none;" multiple>
         
@@ -292,6 +308,7 @@
             <ul>
                 <li><strong>Splitter (Resizer):</strong> You can drag the vertical divider between the two editors to adjust their widths.</li>
                 <li><strong>Undo/Redo:</strong> Reverts or reapplies your text edits inside the active panel.</li>
+                <li><strong>LaTeX Diff:</strong> Opens one TeX source comparing the two editors. Paste source into each pane or choose both .tex files from the Load menu. In the result tab, choose the deletion and addition colors, then copy the source or download the .tex file.</li>
                 <li><strong>Prev/Next Change:</strong> Automatically scrolls to the next or previous highlighted text difference.</li>
                 <li><strong>Empty Line Highlight:</strong> Lines that are entirely empty or contain only spaces/tabs are highlighted in a hatched yellow pattern to help you manage formatting. You can toggle this feature On/Off using the toolbar button.</li>
             </ul>
@@ -305,6 +322,660 @@
         </div>
     </div>
 
+    <script type="text/plain" id="latex-diff-tools">
+// The differ compares TeX units. A formatting command owns its argument, so
+// highlighting inside a heading, for example, cannot split off its closing brace.
+const command = /\\(?:[a-zA-Z@]+\*?|[^])/y;
+const word = /[\p{L}\p{N}\p{M}]+|\r\n|\s+|./uy;
+const textCommands = new Set(('part chapter section subsection subsubsection paragraph subparagraph title author caption footnote emph textrm textsf texttt textnormal textbf textmd textup textit textsl textsc underline mbox').split(' '));
+const secondTextArgument = new Set(['textcolor', 'colorbox', 'href', 'foreignlanguage']);
+const inlineCommands = /^(?:TeX|LaTeX|ldots|dots|ref|eqref|pageref|cite[a-zA-Z]*|url|&|%|#|_|\$|\{|\})$/;
+const literalEnvs = /^(?:verbatim\*?|Verbatim|lstlisting|minted|tikzpicture|align(?:at)?\*?|gather\*?|multline\*?|equation\*?|eqnarray\*?|displaymath|math|flalign\*?)$/;
+const displayEnvs = /^(?:equation\*?|displaymath)$/;
+
+function at(regex, source, index) {
+  regex.lastIndex = index;
+  return regex.exec(source)?.[0];
+}
+
+function commentEnd(source, start) {
+  const end = source.indexOf('\n', start);
+  return end < 0 ? source.length : end + 1;
+}
+
+function verbEnd(source, start) {
+  const delimiter = source[start];
+  if (!delimiter || /\s/.test(delimiter)) return start;
+  const end = source.indexOf(delimiter, start + 1);
+  return end < 0 ? source.length : end + 1;
+}
+
+function afterGroup(source, start) {
+  const stack = [source[start] === '{' ? '}' : ']'];
+  for (let i = start + 1; i < source.length;) {
+    const ch = source[i];
+    if (ch === '\\') {
+      const name = at(command, source, i) || ch;
+      i += name.length;
+      if (/^\\verb\*?$/.test(name)) i = verbEnd(source, i);
+    } else if (ch === '%') {
+      i = commentEnd(source, i);
+    } else {
+      if (ch === '{' || (ch === '[' && stack.at(-1) === ']')) stack.push(ch === '{' ? '}' : ']');
+      else if (ch === stack.at(-1)) {
+        stack.pop();
+        if (!stack.length) return i + 1;
+      }
+      i++;
+    }
+  }
+  return start;
+}
+
+function argumentsAfter(source, start) {
+  const groups = [];
+  let end = start;
+  while (end < source.length) {
+    let begin = end;
+    while (begin < source.length && /\s/.test(source[begin])) begin++;
+    if (/\n[ \t\r]*\n/.test(source.slice(end, begin))) break;
+    if (source[begin] !== '[' && source[begin] !== '{') break;
+    const next = afterGroup(source, begin);
+    if (next === begin) break;
+    groups.push({begin, end: next});
+    end = next;
+  }
+  return groups;
+}
+
+function mathEnd(source, start, delimiter) {
+  for (let i = start; i < source.length; i++) {
+    if (source.startsWith(delimiter, i)) return i;
+    if (source[i] === '%') i = commentEnd(source, i) - 1;
+    else if (source[i] === '\\') i++;
+  }
+  return -1;
+}
+
+function units(source) {
+  const list = [];
+  for (let i = 0; i < source.length;) {
+    const start = i;
+    const ch = source[i];
+    const endOfGroup = ch === '{' ? afterGroup(source, i) : i;
+    let kind = 'text', body, prefix, suffix, key;
+    const openMath = source.startsWith('$$', i) ? '$$' : ch === '$' ? '$' :
+      source.startsWith('\\[', i) ? '\\[' : source.startsWith('\\(', i) ? '\\(' : '';
+    const closeMath = openMath === '\\[' ? '\\]' : openMath === '\\(' ? '\\)' : openMath;
+    const close = openMath ? mathEnd(source, i + openMath.length, closeMath) : -1;
+    if (close >= 0) {
+      kind = openMath === '$' || openMath === '\\(' ? 'inlineMath' : 'displayMath';
+      body = source.slice(i + openMath.length, close);
+      prefix = openMath; suffix = closeMath; key = 'math:' + openMath;
+      i = close + closeMath.length;
+    } else if (ch === '%') {
+      kind = 'comment';
+      i = commentEnd(source, i);
+    } else if (ch === '\\') {
+      const name = at(command, source, i) || ch;
+      i += name.length;
+      kind = 'control';
+      if (/^\\verb\*?$/.test(name)) {
+        i = verbEnd(source, i);
+        kind = 'verbatim';
+      } else {
+        const args = argumentsAfter(source, i);
+        const first = args[0];
+        const env = first && source.slice(first.begin + 1, first.end - 1);
+        if ((name === '\\begin' || name === '\\end') && first) {
+          i = first.end;
+          if (name === '\\begin' && literalEnvs.test(env)) {
+            const endMarker = `\\end{${env}}`;
+            const end = source.indexOf(endMarker, i);
+            if (end >= 0) {
+              body = source.slice(i, end);
+              i = end + endMarker.length;
+              kind = displayEnvs.test(env) ? 'equation' : /^(align|gather)\*?$/.test(env) ? 'alignment' : 'block';
+              if (kind !== 'block') {
+                prefix = source.slice(start, first.end); suffix = endMarker; key = 'math:' + prefix;
+              }
+            }
+          } else if (name === '\\begin' && env !== 'document') {
+            // Environment options / column specifications must stay outside markup.
+            i = args.at(-1).end;
+          }
+        } else if ((textCommands.has(name.slice(1).replace(/\*$/, '')) || secondTextArgument.has(name.slice(1))) && first) {
+          const mandatory = args.filter(group => source[group.begin] === '{');
+          const argument = mandatory[secondTextArgument.has(name.slice(1)) ? 1 : 0];
+          if (argument) {
+            i = argument.end;
+            prefix = source.slice(start, argument.begin + 1);
+            body = source.slice(argument.begin + 1, i - 1);
+            suffix = '}';
+            kind = 'container';
+            key = 'container:' + prefix;
+          }
+        } else {
+          if (args.length) i = args.at(-1).end;
+          if (inlineCommands.test(name.slice(1))) kind = 'inlineCommand';
+        }
+      }
+    } else if (endOfGroup > i) {
+      i = endOfGroup;
+      prefix = '{'; suffix = '}'; body = source.slice(start + 1, i - 1);
+      kind = 'container'; key = 'container:{';
+    } else {
+      i += (at(word, source, i) || ch).length;
+      if (/\s/.test(ch)) kind = 'space';
+      if ('{}&#^_$~'.includes(ch)) kind = 'control';
+    }
+    const raw = source.slice(start, i);
+    list.push({kind, raw, key: key ?? kind + ':' + raw, prefix, body, suffix});
+  }
+  return list;
+}
+
+function splitDocument(source) {
+  // Tokenization skips commented-out document markers and verbatim examples.
+  const tokens = units(source);
+  const start = tokens.findIndex(t => t.kind === 'control' && /^\\begin\s*\{document\}$/.test(t.raw));
+  if (start < 0) return {body: source};
+  const end = tokens.findIndex((t, i) => i > start && t.kind === 'control' && /^\\end\s*\{document\}$/.test(t.raw));
+  const slice = (from, to) => tokens.slice(from, to).map(t => t.raw).join('');
+  return {preamble: slice(0, start), begin: tokens[start].raw, body: slice(start + 1, end < 0 ? undefined : end), end: end < 0 ? '\\end{document}' : slice(end)};
+}
+
+// A bounded LCS finds exact matches in small edits. Larger inputs are split
+// at shared tokens near the middle, with an index to avoid a document-sized matrix.
+function matches(a, b) {
+  const pairs = [];
+  function visit(a0, a1, b0, b1) {
+    while (a0 < a1 && b0 < b1 && a[a0].key === b[b0].key) pairs.push([a0++, b0++]);
+    let tail = 0;
+    while (a0 < a1 && b0 < b1 && a[a1 - 1].key === b[b1 - 1].key) { a1--; b1--; tail++; }
+    const n = a1 - a0, m = b1 - b0;
+    if (n && m && n * m <= 150000) {
+      const stride = m + 1, lengths = new Uint32Array((n + 1) * stride);
+      for (let i = n - 1; i >= 0; i--) {
+        for (let j = m - 1; j >= 0; j--) {
+          const k = i * stride + j;
+          lengths[k] = a[a0 + i].key === b[b0 + j].key ? lengths[k + stride + 1] + 1 : Math.max(lengths[k + 1], lengths[k + stride]);
+        }
+      }
+      let i = 0, j = 0;
+      while (i < n && j < m) {
+        if (a[a0 + i].key === b[b0 + j].key) { pairs.push([a0 + i++, b0 + j++]); continue; }
+        const k = i * stride + j;
+        if (lengths[k + stride] >= lengths[k + 1]) i++; else j++;
+      }
+    } else if (n && m) {
+      const positions = new Map();
+      for (let j = b0; j < b1; j++) {
+        const key = b[j].key;
+        if (!positions.has(key)) positions.set(key, []);
+        positions.get(key).push(j);
+      }
+      let bestA, bestB, bestScore = Infinity;
+      const midA = (a0 + a1) / 2, midB = (b0 + b1) / 2;
+      for (let i = a0; i < a1; i++) {
+        const hits = positions.get(a[i].key);
+        if (!hits || hits.length > 64) continue;
+        for (const j of hits) {
+          const score = Math.abs(i - midA) / n + Math.abs(j - midB) / m + (hits.length - 1) / 64;
+          if (score < bestScore) { bestScore = score; bestA = i; bestB = j; }
+        }
+      }
+      if (bestA === undefined) {
+        // Repetitive text can have no rare anchors. Try the middle first.
+        for (let d = 0; d < n && bestA === undefined; d++) {
+          const i = a0 + ((Math.floor(n / 2) + d) % n), hits = positions.get(a[i].key);
+          if (hits) { bestA = i; bestB = hits[Math.floor(hits.length / 2)]; }
+        }
+      }
+      if (bestA !== undefined) {
+        visit(a0, bestA, b0, bestB);
+        pairs.push([bestA, bestB]);
+        visit(bestA + 1, a1, bestB + 1, b1);
+      }
+    }
+    for (let k = 0; k < tail; k++) pairs.push([a1 + k, b1 + k]);
+  }
+  visit(0, a.length, 0, b.length);
+  return pairs;
+}
+
+function comment(label, source) {
+  return source.split(/\r\n|\r|\n/).map(line => `% ${label} ${line}\n`).join('');
+}
+
+const escapes = {'\\': '\\textbackslash{}', '{': '\\{', '}': '\\}', '%': '\\%', '$': '\\$', '#': '\\#', '_': '\\_', '&': '\\&', '~': '\\textasciitilde{}', '^': '\\textasciicircum{}'};
+function literalDeletion(source) {
+  return source.split(/(\s+)/u).map(s => !s || /^\s/u.test(s) ? s : `\\DiffCheckerDeleted{\\texttt{${s.replace(/[\\{}%$#_&~^]/g, ch => escapes[ch])}}}`).join('');
+}
+
+function change(token, side) {
+  const {raw, kind, body} = token;
+  const deleted = side === 'Deleted';
+  const mark = text => `\\DiffChecker${side}{${text}}`;
+  if (kind === 'space') return raw;
+  if (kind === 'container') {
+    const content = units(body).map(child => change(child, side)).join('');
+    // Removed sectioning/footnote commands must not add numbers or TOC entries.
+    return deleted && /^\\(?:part|chapter|(?:sub)*section|paragraph|caption|footnote)\b/.test(token.prefix) ? content : token.prefix + content + token.suffix;
+  }
+  if (kind === 'block' || kind === 'alignment') {
+    return deleted ? literalDeletion(raw) : `\\begingroup\\color{DiffCheckerAddedColor}\n${raw}\n\\endgroup{}`;
+  }
+  if (kind === 'comment') return deleted ? comment('removed', raw.trimEnd()) : raw;
+  if (kind === 'control') return deleted ? comment('removed', raw) : comment('added', raw) + raw;
+  if (kind === 'inlineMath' || kind === 'displayMath' || kind === 'equation') {
+    // A label or alignment must stay in its native math environment. Use a
+    // literal of its old source so deleted labels never execute a second time.
+    if (!/\\(?:label|tag|begin|end)\b|%|&|\\\\/.test(body)) {
+      if (kind === 'inlineMath') return mark(raw);
+      const formula = mark(`\\ensuremath{\\displaystyle ${body}}`);
+      if (kind === 'equation' && !deleted) return raw.replace(body, () => formula);
+      return `\\[${formula}\\]`;
+    }
+  }
+  if (['verbatim','inlineMath','displayMath','equation'].includes(kind)) {
+    return deleted ? literalDeletion(raw) : `{\\color{DiffCheckerAddedColor}${raw}}`;
+  }
+  return mark(raw);
+}
+
+// Only edit inside a formula when the groups, scripts, and argument-taking
+// commands line up. Otherwise present two complete, balanced formulas.
+const mathAtom = /\\(?:[A-Za-z]+|[^])|[\p{L}\p{M}]|\d+(?:\.\d+)?|\s+|[+*/=<>!,;:().|[\]-]/uy;
+const mathSymbols = /^\\(?:[aA]lpha|[bB]eta|[gG]amma|[dD]elta|(?:var)?epsilon|zeta|eta|[tT]heta|vartheta|iota|kappa|[lL]ambda|mu|nu|[xX]i|[pP]i|varpi|rho|varrho|[sS]igma|varsigma|tau|[uU]psilon|[pP]hi|varphi|chi|[pP]si|[oO]mega|infty|times|cdot|pm|mp|leq?|geq?|neq?|approx|sim|to|in|notin|sin|cos|tan|log|ln|exp|det|ldots|dots|,|;|:|!)$/;
+const mathOperators = /^\\(?:[dt]?frac|sqrt|mathbf|mathrm|mathit|mathcal|mathsf|mathtt)$/;
+
+function mathParts(source) {
+  const parts = [];
+  let run = [];
+  function boundary(part) {
+    parts.push({kind: 'run', atoms: run}, part); run = [];
+  }
+  for (let i = 0; i < source.length;) {
+    const start = i, ch = source[i];
+    if (ch === '{' || ch === '^' || ch === '_') {
+      const script = ch !== '{';
+      if (script) { i++; while (i < source.length && /\s/.test(source[i])) i++; }
+      let body;
+      if (source[i] === '{') {
+        const end = afterGroup(source, i);
+        if (end === i) return null;
+        body = source.slice(i + 1, end - 1); i = end;
+      } else {
+        // A bare script consumes exactly one TeX token, including one digit.
+        const atom = at(mathAtom, source, i);
+        if (!atom || (atom.startsWith('\\') && !mathSymbols.test(atom))) return null;
+        body = /^\d/.test(atom) ? atom[0] : atom; i += body.length;
+      }
+      boundary({kind: ch, raw: source.slice(start, i), body});
+      continue;
+    }
+    const atom = at(mathAtom, source, i);
+    if (!atom) return null;
+    i += atom.length;
+    if (mathOperators.test(atom)) {
+      if (source.slice(i).trimStart()[0] !== '{') return null;
+      boundary({kind: atom, raw: atom});
+    } else {
+      if (atom.startsWith('\\') && !mathSymbols.test(atom)) return null;
+      run.push({raw: atom, key: atom});
+    }
+  }
+  parts.push({kind: 'run', atoms: run});
+  return parts;
+}
+
+function diffMath(left, right) {
+  if (left === right) return right;
+  const a = mathParts(left), b = mathParts(right);
+  if (!a || !b || a.length !== b.length) return null;
+  const result = [];
+  for (let i = 0; i < a.length; i++) {
+    const old = a[i], next = b[i];
+    if (old.kind !== next.kind) return null;
+    if (old.kind === 'run') {
+      const mark = (atom, side) => /^\s+$/.test(atom.raw) ? atom.raw : `\\DiffCheckerMath${side}{${atom.raw}}`;
+      result.push(renderDiff(old.atoms, next.atoms, mark, (_, matched) => matched.raw));
+    } else if (old.raw === next.raw) {
+      result.push(next.raw);
+    } else {
+      const body = diffMath(old.body, next.body);
+      if (body === null) return null;
+      result.push((next.kind === '{' ? '' : next.kind) + '{' + body + '}');
+    }
+  }
+  return result.join('');
+}
+
+// Alignment marks, row spacing, and equation labels stay outside of markup.
+// Nested environments or a changed layout are handled as a complete block.
+function alignmentParts(source) {
+  const parts = [];
+  let start = 0;
+  for (let i = 0; i < source.length;) {
+    const begin = i, ch = source[i++];
+    if (ch === '{') {
+      i = afterGroup(source, begin);
+      if (i === begin) return null;
+      continue;
+    }
+    if (ch === '%') { i = commentEnd(source, begin); continue; }
+    if (ch === '\\') {
+      const name = at(command, source, begin);
+      if (!name || name === '\\begin' || name === '\\end') return null;
+      i = begin + name.length;
+      if (name === '\\\\') {
+        if (source[i] === '*') i++;
+        if (source[i] === '[') {
+          const end = afterGroup(source, i);
+          if (end === i) return null;
+          i = end;
+        }
+      } else if (name === '\\label' || name === '\\tag' || name === '\\tag*') {
+        const arg = argumentsAfter(source, i)[0];
+        if (!arg || source[arg.begin] !== '{') return null;
+        i = arg.end;
+      } else if (name !== '\\notag' && name !== '\\nonumber') continue;
+    } else if (ch !== '&') continue;
+    parts.push({cell: source.slice(start, begin), delimiter: source.slice(begin, i)});
+    start = i;
+  }
+  parts.push({cell: source.slice(start), delimiter: ''});
+  return parts;
+}
+
+function diffAlignment(left, right) {
+  const a = alignmentParts(left), b = alignmentParts(right);
+  if (!a || !b || a.length !== b.length) return null;
+  const result = [];
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].delimiter !== b[i].delimiter) return null;
+    const cell = diffMath(a[i].cell, b[i].cell);
+    if (cell === null) return null;
+    result.push(cell, b[i].delimiter);
+  }
+  return result.join('');
+}
+
+function renderDiff(a, b, changed, matched) {
+  const pairs = matches(a, b);
+  pairs.push([a.length, b.length]);
+  let i = 0, j = 0;
+  const output = [];
+  for (const [ai, bj] of pairs) {
+    while (i < ai) output.push(changed(a[i++], 'Deleted'));
+    while (j < bj) output.push(changed(b[j++], 'Added'));
+    if (ai === a.length) break;
+    output.push(matched(a[i++], b[j++]));
+  }
+  return output.join('');
+}
+
+function diffBody(left, right) {
+  if (left === right) return right;
+  return renderDiff(units(left), units(right), change, (old, next) => {
+    if (old.raw === next.raw) return next.raw;
+    const compare = next.kind === 'container' ? diffBody : next.kind === 'alignment' ? diffAlignment : diffMath;
+    const body = compare(old.body, next.body);
+    return body === null ? change(old, 'Deleted') + change(next, 'Added') : next.prefix + body + next.suffix;
+  });
+}
+
+function hexColor(value, fallback) {
+  return typeof value === 'string' && /^#?[\da-f]{6}$/i.test(value) ? value.replace(/^#/, '').toUpperCase() : fallback;
+}
+
+function foreground(hex) {
+  const [r, g, b] = hex.match(/../g).map(pair => {
+    const c = parseInt(pair, 16) / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.179 ? 'black' : 'white';
+}
+
+function definitions(deleted, added) {
+  return String.raw`% LaTeX Diff highlighting
+\usepackage{xcolor}
+\definecolor{DiffCheckerDeletedColor}{HTML}{${deleted}}
+\definecolor{DiffCheckerAddedColor}{HTML}{${added}}
+\newsavebox{\DiffCheckerStrikeBox}
+\DeclareRobustCommand{\DiffCheckerDeleted}[1]{\begingroup\setlength{\fboxsep}{0pt}%
+  \colorbox{DiffCheckerDeletedColor}{\color{${foreground(deleted)}}\sbox{\DiffCheckerStrikeBox}{#1}%
+    \rlap{\raisebox{.5ex}{\rule{\wd\DiffCheckerStrikeBox}{.08ex}}}\usebox{\DiffCheckerStrikeBox}}\endgroup}
+\DeclareRobustCommand{\DiffCheckerAdded}[1]{\begingroup\setlength{\fboxsep}{0pt}%
+  \colorbox{DiffCheckerAddedColor}{\color{${foreground(added)}}#1}\endgroup}
+\newcommand{\DiffCheckerOldMathStyle}[2]{\DiffCheckerDeleted{$\mathsurround=0pt #1#2$}}
+\newcommand{\DiffCheckerNewMathStyle}[2]{\DiffCheckerAdded{$\mathsurround=0pt #1#2$}}
+\DeclareRobustCommand{\DiffCheckerMathDeleted}[1]{\mathpalette\DiffCheckerOldMathStyle{#1}}
+\DeclareRobustCommand{\DiffCheckerMathAdded}[1]{\mathpalette\DiffCheckerNewMathStyle{#1}}
+\ifdefined\pdfstringdefDisableCommands
+  \pdfstringdefDisableCommands{\def\DiffCheckerDeleted#1{#1}\def\DiffCheckerAdded#1{#1}%
+    \def\DiffCheckerMathDeleted#1{#1}\def\DiffCheckerMathAdded#1{#1}}
+\fi
+`;
+}
+
+function sourceChanges(left, right, section) {
+  if (left === right) return '';
+  const lines = text => (text.match(/[^\n]*\n|[^\n]+$/g) || []).map(raw => ({key: raw, raw}));
+  const a = lines(left), b = lines(right), pairs = matches(a, b);
+  pairs.push([a.length, b.length]);
+  let i = 0, j = 0, result = '';
+  for (const [ai, bj] of pairs) {
+    while (i < ai) result += comment(`${section} removed:`, a[i++].raw.replace(/\r?\n$/, ''));
+    while (j < bj) result += comment(`${section} added:`, b[j++].raw.replace(/\r?\n$/, ''));
+    i++; j++;
+  }
+  return result;
+}
+
+function fragmentWrapper(left, right) {
+  const contains = regex => regex.test(left) || regex.test(right);
+  let preamble = '\\documentclass{article}\n\\usepackage{amsmath}\n';
+  if (contains(/\p{Script=Hangul}/u)) {
+    preamble = '% !TeX program = xelatex\n' + preamble + String.raw`\def\DiffCheckerFont{}
+\newcommand{\DiffCheckerTryFont}[1]{\ifx\DiffCheckerFont\empty\IfFontExistsTF{#1}{\def\DiffCheckerFont{#1}}{}\fi}
+\IfFileExists{kotex.sty}{\usepackage{kotex}}{%
+  \usepackage{iftex}
+  \ifPDFTeX
+    \PackageError{LaTeX Diff}{Korean text requires kotex or a Unicode TeX engine}{Install kotex, or compile with XeLaTeX or LuaLaTeX and a Korean font.}
+  \else
+    \usepackage{fontspec}
+    \DiffCheckerTryFont{Noto Serif CJK KR}\DiffCheckerTryFont{Noto Sans CJK KR}\DiffCheckerTryFont{Noto Serif KR}
+    \DiffCheckerTryFont{NanumMyeongjo}\DiffCheckerTryFont{Malgun Gothic}\DiffCheckerTryFont{Apple SD Gothic Neo}
+    \ifx\DiffCheckerFont\empty
+      \PackageError{LaTeX Diff}{A Korean font is required}{Install Noto Serif CJK KR or the kotex package.}
+    \else
+      \setmainfont{\DiffCheckerFont}\setsansfont{\DiffCheckerFont}\setmonofont{\DiffCheckerFont}
+    \fi
+  \fi
+}
+`;
+  }
+  if (contains(/\\(?:href|url)\b/)) preamble += '\\usepackage{hyperref}\n';
+  return {preamble, begin: '\\begin{document}', end: '\\end{document}\n'};
+}
+
+/** Generate one .tex document. Each supplied color is a six-digit HTML RGB value. */
+function buildLatexDiff(left, right, {deletedColor, addedColor} = {}) {
+  const original = splitDocument(left), revised = left === right ? original : splitDocument(right);
+  if (left === right && revised.begin) return right;
+  const base = revised.begin ? revised : original.begin ? original : fragmentWrapper(left, right);
+  const bothDocs = original.begin && revised.begin;
+  const markup = left === right ? '' : definitions(hexColor(deletedColor, 'FECACA'), hexColor(addedColor, 'BBF7D0'));
+  const notes = bothDocs ? sourceChanges(original.preamble, revised.preamble, 'preamble') + sourceChanges(original.end, revised.end, 'trailer') : '';
+  const preamble = base.preamble + (base.preamble.endsWith('\n') ? '' : '\n') + notes + markup;
+  const body = diffBody(original.body, revised.body);
+  const lead = base.begin && (original.begin || revised.begin) ? '' : '\n';
+  return preamble + base.begin + lead + body + (body.endsWith('\n') ? '' : '\n') + base.end;
+}
+
+// Explicit RGB values keep the dropdown and the exported xcolor definitions in sync.
+const colors = [
+  ['000000', 'Black'], ['444444', 'Dark gray'],
+  ['737373', 'Gray'], ['A3A3A3', 'Silver'],
+  ['D02020', 'Red'], ['A31239', 'Crimson'],
+  ['800000', 'Maroon'], ['D85B52', 'Coral'],
+  ['FF8000', 'Orange'], ['C34500', 'Burnt orange'],
+  ['CF9300', 'Gold'], ['FFDF00', 'Yellow'],
+  ['808000', 'Olive'], ['6BAA00', 'Lime green'],
+  ['008000', 'Green'], ['176435', 'Forest green'],
+  ['008464', 'Emerald'], ['008080', 'Teal'],
+  ['00BCAE', 'Turquoise'], ['00CFE8', 'Cyan'],
+  ['469CCD', 'Sky blue'], ['006A9C', 'Ocean blue'],
+  ['1756C1', 'Blue'], ['2846A3', 'Cobalt'],
+  ['17265A', 'Navy'], ['4B0082', 'Indigo'],
+  ['800080', 'Purple'], ['8445C1', 'Violet'],
+  ['A37AC4', 'Lavender'], ['C500A3', 'Magenta'],
+  ['D13D87', 'Pink'], ['A22353', 'Rose'],
+  ['8B4513', 'Brown'], ['765744', 'Mocha'],
+];
+
+const stylesheet = `
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #f7f8fa; color: #222934;
+    font: 1rem/1.45 'Segoe UI', sans-serif;
+  }
+  main {
+    max-width: 84rem; min-height: 100vh; min-height: 100dvh; margin: auto;
+    padding: clamp(1rem, 3vw, 2.5rem); display: flex; flex-direction: column;
+  }
+  h1 { margin: 0 0 1rem; font-size: 1.6rem; line-height: 1.25; }
+  .toolbar {
+    display: flex; align-items: end; gap: .75rem 1rem; flex-wrap: wrap;
+    padding: 1rem; background: #fff; border: 1px solid #c5cbd4; border-radius: .5rem .5rem 0 0;
+  }
+  label { display: flex; flex-direction: column; gap: .3rem; font-size: .875rem; font-weight: 600; }
+  .picker { display: flex; align-items: center; gap: .45rem; }
+  .swatch { width: .9rem; height: .9rem; border: 1px solid #0003; border-radius: 50%; }
+  select, button { min-height: 2.5rem; padding: .4rem .7rem; border-radius: .35rem; font: inherit; }
+  select { border: 1px solid #858e9c; color: inherit; background: white; }
+  .actions { display: flex; gap: .5rem; flex-wrap: wrap; margin-inline-start: auto; }
+  button { border: 1px solid #858e9c; color: inherit; background: white; cursor: pointer; }
+  button:hover { background: #edf2f6; }
+  .copy { background: #216450; color: #fff; border-color: #216450; font-weight: 600; }
+  .copy:hover { background: #174c3c; }
+  :focus-visible { outline: 3px solid #3266bc; outline-offset: 2px; }
+  textarea {
+    flex: 1 1 auto; width: 100%; min-height: 20rem; resize: vertical; margin: 0;
+    padding: 1rem; border: 1px solid #c5cbd4; border-top: 0; border-radius: 0 0 .5rem .5rem;
+    background: white; color: #19212e; font: .91rem/1.6 ui-monospace, monospace; tab-size: 2;
+  }
+  [role="status"] { min-height: 1.6em; margin: .45rem 0 0; font-size: .875rem; }
+  @media (max-width: 36rem) {
+    .toolbar { align-items: start; }
+    .actions { margin-inline-start: 0; }
+  }
+  body.dark-mode { color-scheme: dark; background: #1e1e1e; color: #d4d4d4; }
+  .dark-mode .toolbar { background: #252526; border-color: #555; }
+  .dark-mode textarea { color: #e2e2e2; background: #1e1e1e; border-color: #555; }
+  .dark-mode select, .dark-mode button { color: #e2e2e2; background: #333; border-color: #777; }
+  .dark-mode button:hover { background: #444; }
+  .dark-mode .copy { color: #f5fffa; background: #285f4c; }
+  .dark-mode .swatch { border-color: #aaa; }
+`;
+
+/** Run in the result tab so its controls work independently of the editor tab. */
+function renderLatexDiff(left, right) {
+  document.documentElement.lang = 'en';
+  document.title = 'LaTeX diff';
+
+  function element(tag, text) {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+  const viewport = element('meta');
+  viewport.name = 'viewport';
+  viewport.content = 'width=device-width, initial-scale=1';
+  document.head.append(viewport, element('style', stylesheet));
+
+  const main = element('main');
+  const toolbar = element('div');
+  toolbar.className = 'toolbar';
+  function addPicker(caption, initialColor) {
+    const label = element('label', caption);
+    const row = element('span');
+    row.className = 'picker';
+    const swatch = element('span');
+    swatch.className = 'swatch';
+    swatch.setAttribute('aria-hidden', 'true');
+    const select = element('select');
+    for (const [hex, name] of colors) {
+      const option = element('option', name);
+      option.value = hex;
+      select.append(option);
+    }
+    select.value = initialColor;
+    function paintSwatch() { swatch.style.backgroundColor = '#' + select.value; }
+    paintSwatch();
+    select.addEventListener('change', paintSwatch);
+    row.append(swatch, select);
+    label.append(row);
+    toolbar.append(label);
+    return select;
+  }
+  const deleted = addPicker('Deletion color (left)', 'D02020');
+  const added = addPicker('Addition color (right)', '1756C1');
+  const actions = element('div');
+  actions.className = 'actions';
+  const download = element('button', 'Download .tex');
+  download.type = 'button';
+  const copy = element('button', 'Copy source');
+  copy.type = 'button';
+  copy.className = 'copy';
+  actions.append(download, copy);
+  toolbar.append(actions);
+  const source = element('textarea');
+  source.setAttribute('aria-label', 'LaTeX source');
+  source.readOnly = true;
+  source.spellcheck = false;
+  const status = element('p');
+  status.setAttribute('role', 'status');
+  main.append(element('h1', document.title), toolbar, source, status);
+  document.body.append(main);
+
+  function refresh() {
+    const top = source.scrollTop;
+    source.value = buildLatexDiff(left, right, { deletedColor: deleted.value, addedColor: added.value });
+    source.scrollTop = top;
+    status.textContent = '';
+  }
+  deleted.addEventListener('change', refresh);
+  added.addEventListener('change', refresh);
+  download.addEventListener('click', () => {
+    const url = URL.createObjectURL(new Blob([source.value], { type: 'application/x-tex;charset=utf-8' }));
+    const link = element('a');
+    link.href = url;
+    link.download = 'diff.tex';
+    document.body.append(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+  copy.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(source.value);
+      status.textContent = 'Copied.';
+      return;
+    } catch {
+      // Local files and some browsers require a selection-based clipboard operation.
+    }
+    source.focus();
+    source.select();
+    let copied = false;
+    try { copied = document.execCommand('copy'); } catch { /* Keep the selection for manual copy. */ }
+    status.textContent = copied ? 'Copied.' : 'Source selected. Press Ctrl+C or ⌘C to copy.';
+  });
+  refresh();
+}
+    </script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs/loader.min.js"></script>
     <script>
         const MAX_RECOVERY = 50;
@@ -644,6 +1315,54 @@
             originalModel = monaco.editor.createModel("", "text/plain");
             modifiedModel = monaco.editor.createModel("", "text/plain");
             diffEditor.setModel({ original: originalModel, modified: modifiedModel });
+            function bindLatexFilePicker(inputId, editor) {
+                const input = document.getElementById(inputId);
+                input.disabled = false;
+                input.addEventListener('change', async () => {
+                    const file = input.files[0];
+                    if (!file) return;
+                    const status = document.getElementById('latex-import-status');
+                    try {
+                        const model = editor.getModel();
+                        const source = await file.text();
+                        if (input.files[0] !== file) return;
+                        editor.pushUndoStop();
+                        editor.executeEdits('open-latex', [{ range: model.getFullModelRange(), text: source }]);
+                        editor.pushUndoStop();
+                        status.textContent = `Loaded ${file.name}.`;
+                    } catch {
+                        status.textContent = `Could not read ${file.name}.`;
+                    } finally {
+                        if (input.files[0] === file) input.value = '';
+                    }
+                });
+            }
+            bindLatexFilePicker('latex-left-file', diffEditor.getOriginalEditor());
+            bindLatexFilePicker('latex-right-file', diffEditor.getModifiedEditor());
+            const latexDiffButton = document.getElementById('latex-diff');
+            latexDiffButton.disabled = false;
+            latexDiffButton.addEventListener('click', () => {
+                const status = document.getElementById('latex-diff-status');
+                const result = window.open('', '_blank');
+                if (!result) {
+                    status.textContent = 'Allow pop-ups for this page and click LaTeX Diff again.';
+                    return;
+                }
+                result.opener = null;
+                status.textContent = '';
+                try {
+                    // Install the result UI in its own tab so it works after this editor closes.
+                    const script = result.document.createElement('script');
+                    script.textContent = document.getElementById('latex-diff-tools').textContent;
+                    result.document.head.append(script);
+                    result.document.body.classList.toggle('dark-mode', isDarkMode);
+                    result.renderLatexDiff(originalModel.getValue(), modifiedModel.getValue());
+                } catch (error) {
+                    result.close();
+                    status.textContent = 'Could not generate the LaTeX diff.';
+                    console.error('LaTeX diff failed', error);
+                }
+            });
             
             updateFileNameUI();
 
