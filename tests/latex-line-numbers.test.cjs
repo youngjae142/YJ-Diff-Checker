@@ -124,7 +124,26 @@ test('unrelated formulas travel with the sentence while edits inside a shared fo
   assert.equal(resultBody('the old $u$ structure', 'the entire $v$ phrase'),
     String.raw`the \DiffCheckerDeleted{old $u$ structure}\DiffCheckerAdded{entire $v$ phrase}`);
   assert.equal(resultBody('the model $x^2$ fits', 'the model $x^3$ fits'),
-    String.raw`the model $x^{\DiffCheckerMathDeleted{2}\DiffCheckerMathAdded{3}}$ fits`);
+    String.raw`the model $x^{\DiffCheckerDeleted{2}\DiffCheckerAdded{3}}$ fits`);
   const result = resultBody('Old $u$ then $m$ previously.', 'New $m$ recently.');
   assert.ok(result.includes(String.raw`\DiffCheckerDeleted{Old $u$ then}\DiffCheckerAdded{New} $m$ `));
+});
+
+test('the entire export uses the same two change commands for text, references, and math', () => {
+  const left = documentWith(String.raw`Old subject. Shared $x^2$. End.`);
+  const right = documentWith(String.raw`New subject. Shared $x^3$. See \ref {fig:a} and \cite[see p. 2]{key}.
+\begin{equation}
+a + \frac{b}{c}
+\end{equation}
+End.`);
+  const result = buildLatexDiff(left, right);
+  assert.doesNotMatch(result, /\\DiffChecker(?:(?:Added|Deleted)Box|Math(?:Added|Deleted))\b/);
+  const body = result.split('\\begin{document}')[1];
+  assert.ok(body.includes(String.raw`\DiffCheckerDeleted{Old}\DiffCheckerAdded{New}`));
+  assert.ok(body.includes(String.raw`$x^{\DiffCheckerDeleted{2}\DiffCheckerAdded{3}}$`));
+  assert.ok(body.includes(String.raw`\DiffCheckerAdded{See {\ref {fig:a}} and {\cite[see p. 2]{key}}.}`));
+  assert.ok(body.includes(String.raw`\begin{equation}
+\DiffCheckerAdded{a + \frac{b}{c}}
+\end{equation}`));
+  assert.deepEqual(lineNumbers(result, 'frac{b}{c}'), lineNumbers(right, 'frac{b}{c}'));
 });

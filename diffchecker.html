@@ -593,6 +593,7 @@ function inlineContainer(token) {
 function phrasePart(token) {
   if (token.kind === 'text' || token.kind === 'space' || token.raw === '~' || simpleEscape.test(token.raw)) return true;
   if (/[\r\n]/.test(token.raw)) return false;
+  if (token.kind === 'inlineCommand') return true;
   if (token.kind === 'inlineMath') return !/\\(?:label|tag|begin|end)\b|\\\\/.test(token.body);
   return inlineContainer(token) && units(token.body).every(phrasePart);
 }
@@ -630,8 +631,8 @@ function changedProse(tokens, side, notes) {
     } else {
       // The run splits at top-level spaces. Group a spaced formula or command
       // prefix so its delimiters and arguments travel together as one word.
-      const protectSpaces = token.kind === 'inlineMath' ? /\s/.test(token.raw) :
-        inlineContainer(token) && /\s/.test(token.prefix);
+      const indivisible = token.kind === 'inlineMath' || token.kind === 'inlineCommand';
+      const protectSpaces = indivisible ? /\s/.test(token.raw) : inlineContainer(token) && /\s/.test(token.prefix);
       phrase += protectSpaces ? '{' + token.raw + '}' : token.raw;
     }
   }
@@ -642,7 +643,6 @@ function changedProse(tokens, side, notes) {
 function change(token, side, notes) {
   const {raw, kind, body} = token;
   const deleted = side === 'Deleted';
-  const mark = text => `\\DiffChecker${side}Box{${text}}`;
   if (kind === 'paragraph') return deleted ? '\\par{}' : raw;
   if (kind === 'space') return raw;
   if (kind === 'container') {
@@ -666,16 +666,17 @@ function change(token, side, notes) {
     // A label or alignment must stay in its native math environment. Use a
     // literal of its old source so deleted labels never execute a second time.
     if (!/\\(?:label|tag|begin|end)\b|%|&|\\\\/.test(body)) {
-      if (kind === 'inlineMath') return mark(raw);
-      const formula = mark(`\\ensuremath{\\displaystyle ${body}}`);
-      if (kind === 'equation' && !deleted) return token.prefix + formula + token.suffix;
-      return `\\[${formula}\\]`;
+      const formula = markRun(body, side);
+      // A removed numbered equation must not advance the right document's counter.
+      if (kind === 'equation' && deleted) return `\\[${formula}\\]`;
+      return token.prefix + formula + token.suffix;
     }
   }
   if (['verbatim','inlineMath','displayMath','equation'].includes(kind)) {
     return deleted ? literalDeletion(raw) : `{\\color{DiffCheckerAddedColor}${raw}}`;
   }
-  return mark(raw);
+  // An inline command with spaced options or arguments is one TeX unit.
+  return markRun(/\s/.test(raw) ? '{' + raw + '}' : raw, side);
 }
 
 // Only edit inside a formula when the groups, scripts, and argument-taking
@@ -735,7 +736,7 @@ function diffMath(left, right) {
     if (old.kind !== next.kind) return null;
     if (old.kind === 'run') {
       const anchor = atom => lexical.test(atom.raw) || /^[=<>]$/.test(atom.raw);
-      const mark = (atoms, side) => markRun(atoms.map(atom => atom.raw).join(''), 'Math' + side);
+      const mark = (atoms, side) => markRun(atoms.map(atom => atom.raw).join(''), side);
       const pairs = anchorPairs(old.atoms, next.atoms, anchor);
       result.push(renderDiff(old.atoms, next.atoms, pairs, mark, (_, matched) => matched.raw));
     } else if (old.raw === next.raw) {
@@ -940,47 +941,52 @@ function definitions(deleted, added) {
 \usepackage{xcolor}
 \definecolor{DiffCheckerDeletedColor}{HTML}{${deleted}}
 \definecolor{DiffCheckerAddedColor}{HTML}{${added}}
-\newsavebox{\DiffCheckerStrikeBox}
-\newsavebox{\DiffCheckerSpaceBox}
-\DeclareRobustCommand{\DiffCheckerDeletedBox}[1]{\begingroup\setlength{\fboxsep}{0pt}%
-  \colorbox{DiffCheckerDeletedColor}{\color{${foreground(deleted)}}\sbox{\DiffCheckerStrikeBox}{#1}%
-    \usebox{\DiffCheckerStrikeBox}\llap{\raisebox{.5ex}{\rule{\wd\DiffCheckerStrikeBox}{.08ex}}}}\endgroup}
-\DeclareRobustCommand{\DiffCheckerAddedBox}[1]{\begingroup\setlength{\fboxsep}{0pt}%
-  \colorbox{DiffCheckerAddedColor}{\color{${foreground(added)}}#1}\endgroup}
-% A colored leader is ordinary interword glue: it stretches and disappears at a line break.
 \ExplSyntaxOn
+\box_new:N \l__diffchecker_strike_box
+\box_new:N \l__diffchecker_space_box
 \seq_new:N \l__diffchecker_words_seq
-\cs_new_protected:Npn \DiffCheckerRun #1#2 {
-  \group_begin:
+\cs_new_protected:Npn \__diffchecker_strike:n #1 {
+  \sbox{\l__diffchecker_strike_box}{#1}
+  \usebox{\l__diffchecker_strike_box}
+  \llap{\raisebox{.5ex}{\rule{\wd\l__diffchecker_strike_box}{.08ex}}}
+}
+\cs_new_protected:Npn \__diffchecker_math:nn #1#2 {
+  \__diffchecker_paint:n {$\mathsurround=0pt #1#2$}
+}
+% A colored leader is interword glue: it stretches and disappears at a line break.
+\cs_new_protected:Npn \__diffchecker_text:n #1 {
   \leavevmode
-  \seq_set_split:Nnn \l__diffchecker_words_seq { ~ } {#2}
+  \seq_set_split:Nnn \l__diffchecker_words_seq { ~ } {#1}
   \int_compare:nNnT {\seq_count:N \l__diffchecker_words_seq} > {1} {
     % One-point tiles overlap by half a point on either side to cover both edges.
-    \sbox{\DiffCheckerSpaceBox}{\kern-.5pt #1{\strut\kern2pt}\kern-.5pt}
+    \sbox{\l__diffchecker_space_box}{\kern-.5pt \__diffchecker_paint:n {\strut\kern2pt}\kern-.5pt}
   }
   \seq_map_indexed_inline:Nn \l__diffchecker_words_seq {
     \int_compare:nNnT {##1} > {1} {
-      \cleaders\copy\DiffCheckerSpaceBox\hskip
+      \cleaders\copy\l__diffchecker_space_box\hskip
         \fontdimen2\font~plus~\fontdimen3\font~minus~\fontdimen4\font\relax
     }
     \tl_if_empty:nTF {##2} {
       % Font commands may replace trailing glue when applying italic correction.
       \int_compare:nNnT {##1} > {1} {\kern0pt}
-    } {#1{\strut ##2}}
+    } {\__diffchecker_paint:n {\strut ##2}}
   }
+}
+% Use the current math style for formulas and allow line breaks in prose.
+\cs_new_protected:Npn \__diffchecker_mark:nnNn #1#2#3#4 {
+  \group_begin:
+  \setlength{\fboxsep}{0pt}
+  \cs_set_protected:Npn \__diffchecker_paint:n ##1 {\colorbox{#1}{\color{#2}#3{##1}}}
+  \mode_if_math:TF {\mathpalette\__diffchecker_math:nn{#4}} {\__diffchecker_text:n {#4}}
   \group_end:
 }
+\DeclareRobustCommand{\DiffCheckerAdded}[1]{
+  \__diffchecker_mark:nnNn {DiffCheckerAddedColor}{${foreground(added)}}\use:n {#1}}
+\DeclareRobustCommand{\DiffCheckerDeleted}[1]{
+  \__diffchecker_mark:nnNn {DiffCheckerDeletedColor}{${foreground(deleted)}}\__diffchecker_strike:n {#1}}
 \ExplSyntaxOff
-\DeclareRobustCommand{\DiffCheckerDeleted}[1]{\DiffCheckerRun\DiffCheckerDeletedBox{#1}}
-\DeclareRobustCommand{\DiffCheckerAdded}[1]{\DiffCheckerRun\DiffCheckerAddedBox{#1}}
-\newcommand{\DiffCheckerOldMathStyle}[2]{\DiffCheckerDeletedBox{$\mathsurround=0pt #1#2$}}
-\newcommand{\DiffCheckerNewMathStyle}[2]{\DiffCheckerAddedBox{$\mathsurround=0pt #1#2$}}
-\DeclareRobustCommand{\DiffCheckerMathDeleted}[1]{\mathpalette\DiffCheckerOldMathStyle{#1}}
-\DeclareRobustCommand{\DiffCheckerMathAdded}[1]{\mathpalette\DiffCheckerNewMathStyle{#1}}
 \ifdefined\pdfstringdefDisableCommands
-  \pdfstringdefDisableCommands{\def\DiffCheckerDeleted#1{#1}\def\DiffCheckerAdded#1{#1}%
-    \def\DiffCheckerDeletedBox#1{#1}\def\DiffCheckerAddedBox#1{#1}%
-    \def\DiffCheckerMathDeleted#1{#1}\def\DiffCheckerMathAdded#1{#1}}
+  \pdfstringdefDisableCommands{\def\DiffCheckerDeleted#1{#1}\def\DiffCheckerAdded#1{#1}}
 \fi
 `);
 }
