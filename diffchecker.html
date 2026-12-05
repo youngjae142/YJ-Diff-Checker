@@ -331,6 +331,7 @@ const lexical = /[\p{L}\p{N}\p{M}]/u;
 const blankLine = /\n[\t ]*\r?\n|\r[\t ]*\r/;
 const textCommands = new Set(('part chapter section subsection subsubsection paragraph subparagraph title author caption footnote emph textrm textsf texttt textnormal textbf textmd textup textit textsl textsc underline mbox').split(' '));
 const secondTextArgument = new Set(['textcolor', 'colorbox', 'href', 'foreignlanguage']);
+const textGlyph = /^\\(?:AA|aa|AE|ae|OE|oe|O|o|L|l|ss|i|j)$/;
 const inlineCommands = /^(?:TeX|LaTeX|ldots|dots|ref|eqref|pageref|cite[a-zA-Z]*|url|&|%|#|_|\$|\{|\})$/;
 const literalEnvs = /^(?:verbatim\*?|Verbatim|lstlisting|minted|tikzpicture|align(?:at)?\*?|gather\*?|multline\*?|equation\*?|eqnarray\*?|displaymath|math|flalign\*?)$/;
 const displayEnvs = /^(?:equation\*?|displaymath)$/;
@@ -426,6 +427,9 @@ function units(source) {
       if (/^\\verb\*?$/.test(name)) {
         i = verbEnd(source, i);
         kind = 'verbatim';
+      } else if (textGlyph.test(name)) {
+        if (source.startsWith('{}', i)) i += 2;
+        kind = 'text';
       } else {
         const args = argumentsAfter(source, i);
         const first = args[0];
@@ -550,10 +554,6 @@ function matches(a, b) {
   return pairs;
 }
 
-function comment(label, source) {
-  return source.split(/\r\n|\r|\n/).map(line => `% ${label} ${line}\n`).join('');
-}
-
 // Old material may occupy space on a right-hand line but must never create a
 // physical line. Keep control words delimited when removing a TeX comment.
 function compactDeleted(source) {
@@ -592,7 +592,9 @@ function inlineContainer(token) {
 
 function phrasePart(token) {
   if (token.kind === 'text' || token.kind === 'space' || token.raw === '~' || simpleEscape.test(token.raw)) return true;
-  return inlineContainer(token) && !blankLine.test(token.raw) && units(token.body).every(phrasePart);
+  if (/[\r\n]/.test(token.raw)) return false;
+  if (token.kind === 'inlineMath') return !/\\(?:label|tag|begin|end)\b|\\\\/.test(token.body);
+  return inlineContainer(token) && units(token.body).every(phrasePart);
 }
 
 function markRun(raw, name, markLeading = false, markTrailing = false) {
@@ -611,7 +613,11 @@ function changedProse(tokens, side, notes) {
     phrase = '';
   }
   for (const token of tokens) {
-    if (!phrasePart(token)) {
+    if (side === 'Added' && token.kind === 'space' && /[\r\n]/.test(token.raw)) {
+      flush();
+      result += token.raw;
+      followsStyle = false;
+    } else if (!phrasePart(token)) {
       flush();
       result += change(token, side, notes);
       followsStyle = false;
@@ -622,9 +628,11 @@ function changedProse(tokens, side, notes) {
       result += change(token, side, notes);
       followsStyle = true;
     } else {
-      // Spaces between a formatting command and its argument are legal TeX.
-      // Protect the complete command from word splitting in a change macro.
-      phrase += inlineContainer(token) && /\s/.test(token.prefix) ? '{' + token.raw + '}' : token.raw;
+      // The run splits at top-level spaces. Group a spaced formula or command
+      // prefix so its delimiters and arguments travel together as one word.
+      const protectSpaces = token.kind === 'inlineMath' ? /\s/.test(token.raw) :
+        inlineContainer(token) && /\s/.test(token.prefix);
+      phrase += protectSpaces ? '{' + token.raw + '}' : token.raw;
     }
   }
   flush();
@@ -649,10 +657,10 @@ function change(token, side, notes) {
     const environment = /^\\begin\s*\{([^}]+)\}/.exec(raw)[1];
     return `\\AddToHookNext{env/${environment}/begin}{\\color{DiffCheckerAddedColor}}${raw}`;
   }
-  if (kind === 'comment' && !deleted) return raw;
   if (kind === 'comment' || kind === 'control') {
-    notes.push(comment(deleted ? 'removed' : 'added', raw.trimEnd()));
-    return deleted ? '' : raw;
+    if (!deleted) return raw;
+    for (const line of raw.trimEnd().split(/\r\n|[\r\n]/)) notes.push('removed ' + line);
+    return '';
   }
   if (kind === 'inlineMath' || kind === 'displayMath' || kind === 'equation') {
     // A label or alignment must stay in its native math environment. Use a
@@ -844,8 +852,31 @@ function proseAnchor(token) {
   return token.kind !== 'space' && token.raw !== '~' && !simpleEscape.test(token.raw);
 }
 
+// Formula delimiters and font switches alone do not anchor a replacement.
+function mathContentKeys(token) {
+  const atoms = token.body.match(/\\(?:[A-Za-z@]+|[^])|[\p{L}\p{M}]|\d+(?:\.\d+)?/gu) || [];
+  const content = atoms.filter(atom => !atom.startsWith('\\') || (lexical.test(atom) && mathSymbols.test(atom)));
+  return Array.from(new Set(content), atom => token.key + ':' + atom);
+}
+
+function partialAnchors(tokens, from, to) {
+  const anchors = [];
+  for (let index = from; index < to; index++) {
+    const token = tokens[index];
+    if (inlineContainer(token)) anchors.push({index, key: token.key});
+    if (token.kind === 'inlineMath') {
+      for (const key of mathContentKeys(token)) anchors.push({index, key});
+    }
+  }
+  return anchors;
+}
+
 function contentKeys(body) {
-  return units(body).flatMap(token => token.kind === 'container' ? contentKeys(token.body) : proseAnchor(token) ? [token.key] : []);
+  return units(body).flatMap(token => {
+    if (token.kind === 'container') return contentKeys(token.body);
+    if (token.kind === 'inlineMath') return mathContentKeys(token);
+    return proseAnchor(token) ? [token.key] : [];
+  });
 }
 
 function sharedAnchor(old, next) {
@@ -856,17 +887,22 @@ function sharedAnchor(old, next) {
 }
 
 function prosePairs(a, b) {
-  // Repeated uses of the same style often have completely different content.
-  // Reserve all exact inline matches before pairing edited style arguments.
-  const exact = anchorPairs(a, b, proseAnchor, token => inlineContainer(token) ? 'inline:' + token.raw : token.key);
+  // Match exact formulas and formatting first. A shared delimiter alone must
+  // not split two unrelated sentences into alternating deletions and additions.
+  const exact = anchorPairs(a, b, proseAnchor, token =>
+    inlineContainer(token) || token.kind === 'inlineMath' ? 'inline:' + token.raw : token.key);
   exact.push([a.length, b.length]);
   const pairs = [];
   let i = 0, j = 0;
   for (const [ai, bj] of exact) {
     if (i < ai && j < bj) {
-      const partial = anchorPairs(a.slice(i, ai), b.slice(j, bj), inlineContainer);
-      for (const [x, y] of partial) {
-        if (sharedAnchor(a[i + x], b[j + y])) pairs.push([i + x, j + y]);
+      const left = partialAnchors(a, i, ai), right = partialAnchors(b, j, bj);
+      for (const [x, y] of matches(left, right)) {
+        const u = left[x].index, v = right[y].index;
+        // Several shared symbols can refer to the same formula.
+        if (u < i || v < j || (a[u].kind !== 'inlineMath' && !sharedAnchor(a[u], b[v]))) continue;
+        pairs.push([u, v]);
+        i = u + 1; j = v + 1;
       }
     }
     if (ai < a.length) pairs.push([ai, bj]);
@@ -982,18 +1018,15 @@ function inheritedPreamble(source) {
   return String.raw`\ExplSyntaxOn\str_set_convert:Nnnn\l_tmpa_str{${hex}}{utf8/hex}{default}\cs_set_protected:Npx\DiffCheckerPreamble{\exp_not:N\tex_scantokens:D{\exp_not:V\l_tmpa_str}}\ExplSyntaxOff\DiffCheckerPreamble `;
 }
 
-function sourceChanges(left, right, section) {
-  if (left === right) return '';
-  const lines = text => (text.match(/[^\r\n]*(?:\r\n|[\r\n])|[^\r\n]+$/g) || []).map(raw => ({key: raw, raw}));
-  const a = lines(left), b = lines(right), pairs = matches(a, b);
-  pairs.push([a.length, b.length]);
-  let i = 0, j = 0, result = '';
-  for (const [ai, bj] of pairs) {
-    while (i < ai) result += comment(`${section} removed:`, a[i++].raw.replace(/(?:\r\n|[\r\n])$/, ''));
-    while (j < bj) result += comment(`${section} added:`, b[j++].raw.replace(/(?:\r\n|[\r\n])$/, ''));
-    i++; j++;
+function recordRemovedLines(left, right, section, notes) {
+  if (left === right) return;
+  const counts = new Map();
+  for (const line of right.split(/\r\n|[\r\n]/)) counts.set(line, (counts.get(line) || 0) + 1);
+  for (const line of left.split(/\r\n|[\r\n]/)) {
+    const count = counts.get(line);
+    if (count) counts.set(line, count - 1);
+    else if (line.trim()) notes.push(section + ' removed: ' + line);
   }
-  return result;
 }
 
 function fragmentWrapper(left, right) {
@@ -1036,6 +1069,19 @@ function syntheticEnd(body, newline) {
   return (needsLine ? newline : '') + '\\end{document}';
 }
 
+// Keep source-only changes in the preamble without adding a physical line.
+// The local macro discards its argument. Escape TeX syntax before it is read,
+// including paired carets, which TeX recognizes before ordinary tokenization.
+function sourceNotes(notes) {
+  if (!notes.length) return '';
+  const encode = line => line.replace(/[\\%{}^#$&_~\p{C}\u2028\u2029]/gu, ch => {
+    if (/[\\%{}^#$&_~]/.test(ch)) return '\\' + ch;
+    return '[U+' + ch.codePointAt(0).toString(16).toUpperCase().padStart(4, '0') + ']';
+  });
+  const records = notes.map(note => `\\DiffCheckerSourceNote{${encode(note)}}`);
+  return '\\begingroup\\def\\DiffCheckerSourceNote#1{}' + records.join('') + '\\endgroup ';
+}
+
 /** Generate a standalone .tex file using the right input's physical source lines. */
 function buildLatexDiff(left, right, {deletedColor, addedColor} = {}) {
   const original = splitDocument(left), revised = left === right ? original : splitDocument(right);
@@ -1044,27 +1090,25 @@ function buildLatexDiff(left, right, {deletedColor, addedColor} = {}) {
   const markup = left === right ? '' : definitions(hexColor(deletedColor, 'FECACA'), hexColor(addedColor, 'BBF7D0'));
   const notes = [];
   if (original.begin && revised.begin) {
-    notes.push(sourceChanges(original.preamble, revised.preamble, 'preamble'), sourceChanges(original.end, revised.end, 'trailer'));
+    recordRemovedLines(original.preamble, revised.preamble, 'preamble', notes);
+    recordRemovedLines(original.end, revised.end, 'trailer', notes);
   }
-  let document;
   if (revised.begin) {
     // splitDocument supplies an end marker for an incomplete right document.
     const missingEnd = revised.preamble.length + revised.begin.length + revised.body.length === right.length;
     const body = diffBody(original.body, revised.body, notes);
-    document = revised.preamble + markup + revised.begin + body + (missingEnd ? syntheticEnd(body, newline) : revised.end);
+    return revised.preamble + markup + sourceNotes(notes) + revised.begin + body + (missingEnd ? syntheticEnd(body, newline) : revised.end);
   } else {
     // Align leading editor directives before diffing. Left-only material may
     // otherwise be emitted before the right's first-line engine directive.
     const leading = leadingSourceLines(revised.body);
     const oldLeading = leadingSourceLines(original.body);
-    if (oldLeading.includes('%')) notes.push(sourceChanges(oldLeading, leading, 'leading source'));
+    if (oldLeading.includes('%')) recordRemovedLines(oldLeading, leading, 'leading source', notes);
     const body = diffBody(original.body.slice(oldLeading.length), revised.body.slice(leading.length), notes);
     const separator = leading && !/[\r\n]$/.test(leading) ? newline : '';
     const preamble = original.begin ? inheritedPreamble(original.preamble) : compactPreamble(fragmentWrapper(left, right));
-    document = leading + separator + preamble + markup + '\\begin{document}' + body + syntheticEnd(body, newline);
+    return leading + separator + preamble + markup + sourceNotes(notes) + '\\begin{document}' + body + syntheticEnd(body, newline);
   }
-  const annotations = notes.join('').replace(/\r\n|[\r\n]/g, newline);
-  return annotations ? document + (/[\r\n]$/.test(document) ? '' : newline) + annotations : document;
 }
 
 // Explicit RGB values keep the dropdown and the exported xcolor definitions in sync.

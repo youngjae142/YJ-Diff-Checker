@@ -15,12 +15,10 @@ function lineNumbers(source, marker) {
 
 function checkLines(left, right, markers) {
   const result = buildLatexDiff(left, right);
-  const lastLine = right.split(/\r\n|\r|\n/).length;
   for (const marker of markers) {
     const expected = lineNumbers(right, marker);
     assert.ok(expected.length, `Missing fixture marker ${marker}`);
-    // The exporter may append notes after the entire right-hand document.
-    assert.deepEqual(lineNumbers(result, marker).filter(n => n <= lastLine), expected, marker);
+    assert.deepEqual(lineNumbers(result, marker), expected, marker);
   }
   return result;
 }
@@ -71,4 +69,62 @@ test('a changed fragment keeps its engine directive on the first physical line',
   const result = checkLines(left, right, ['SecondMarker', 'ThirdMarker']);
   assert.ok(result.startsWith('% !TeX program = xelatex\n'));
   assert.equal(result.split('\n').length, right.split('\n').length);
+});
+
+function documentWith(body, eol = '\n') {
+  return ['\\documentclass{article}', '\\begin{document}', body, '\\end{document}'].join(eol);
+}
+
+function resultBody(left, right, eol = '\n') {
+  const result = buildLatexDiff(documentWith(left, eol), documentWith(right, eol));
+  const begin = '\\begin{document}' + eol;
+  const end = eol + '\\end{document}';
+  assert.ok(result.endsWith(end));
+  assert.ok(result.includes(begin));
+  return result.slice(result.indexOf(begin) + begin.length, -end.length);
+}
+
+test('added inline formulas stay in the same phrase and each right source line gets its own markup', () => {
+  for (const subscript of ['_', '\\_']) {
+    for (const eol of ['\n', '\r\n', '\r']) {
+      const added = String.raw`signed force errors $\varepsilon^F${subscript}{m,\xi}$ over all test force components $m$ and ensemble members $\xi$.`;
+      const right = 'For each training condition, we pool the ' + added + eol + '  We denote the empirical distribution.';
+      const expected = String.raw`\DiffCheckerDeleted{To assess}\DiffCheckerAdded{For each training condition, we pool} the \DiffCheckerDeleted{normality}\DiffCheckerAdded{${added}}` +
+        eol + String.raw`  \DiffCheckerAdded{We denote the empirical distribution.}`;
+      assert.equal(resultBody('To assess the normality', right, eol), expected);
+    }
+  }
+});
+
+test('spaces inside either inline math delimiter stay grouped on both sides of an edit', () => {
+  const line = String.raw`Head alpha $a + b$ beta \(p + q\) gamma tail.`;
+  for (const side of ['Added', 'Deleted']) {
+    const inputs = side === 'Added' ? ['Head tail.', line] : [line, 'Head tail.'];
+    assert.equal(resultBody(...inputs), String.raw`Head \DiffChecker${side}{alpha {$a + b$} beta {\(p + q\)} gamma} tail.`);
+  }
+  assert.equal(resultBody('Both $m$ old.', 'Both $m$ new.'), String.raw`Both $m$ \DiffCheckerDeleted{old}\DiffCheckerAdded{new}.`);
+});
+
+test('added text glyphs appear once each on their right source line and create no trailer', () => {
+  const glyphs = String.raw`First \AA{}, second \AA{}, third \AA{}.`;
+  assert.equal(resultBody('Unit', 'Unit ' + glyphs), String.raw`Unit \DiffCheckerAdded{${glyphs}}`);
+});
+
+test('an authored trailer stays verbatim even when deleted controls need source notes', () => {
+  const left = documentWith(String.raw`Old \label{removed-label} text.`) + '\n% earlier trailer';
+  const tail = '\r\n% author trailer\r\n';
+  const right = documentWith(String.raw`New \AA{} text.`, '\r\n') + tail;
+  const result = buildLatexDiff(left, right);
+  assert.ok(result.endsWith('\\end{document}' + tail));
+  assert.ok(result.includes('removed-label'));
+  assert.equal(result.split(/\r\n|[\r\n]/).length, right.split(/\r\n|[\r\n]/).length);
+});
+
+test('unrelated formulas travel with the sentence while edits inside a shared formula stay local', () => {
+  assert.equal(resultBody('the old $u$ structure', 'the entire $v$ phrase'),
+    String.raw`the \DiffCheckerDeleted{old $u$ structure}\DiffCheckerAdded{entire $v$ phrase}`);
+  assert.equal(resultBody('the model $x^2$ fits', 'the model $x^3$ fits'),
+    String.raw`the model $x^{\DiffCheckerMathDeleted{2}\DiffCheckerMathAdded{3}}$ fits`);
+  const result = resultBody('Old $u$ then $m$ previously.', 'New $m$ recently.');
+  assert.ok(result.includes(String.raw`\DiffCheckerDeleted{Old $u$ then}\DiffCheckerAdded{New} $m$ `));
 });
