@@ -1,45 +1,45 @@
 # YJ Diff Checker
 
-두 버전의 글을 브라우저에 나란히 놓고, 어느 단어와 줄이 달라졌는지 확인하는 편집기입니다. LaTeX 원고를 비교할 때는 삭제한 문장에 취소선을 긋고 추가한 문장을 색으로 표시한 `.tex` 파일도 만들 수 있습니다.
+Compare two versions of a document side by side in your browser. As you edit, YJ Diff Checker highlights the words and lines that changed. For LaTeX manuscripts, you can also export a single `.tex` file that shows deletions with strikethrough and additions with a highlight when you compile it.
 
-[앱 다운로드 (ZIP)](https://github.com/youngjae142/YJ-Diff-Checker/archive/refs/heads/main.zip)
+[Download the app (ZIP)](https://github.com/youngjae142/YJ-Diff-Checker/archive/refs/heads/main.zip)
 
-## 처음 비교하기
+## Compare two versions
 
-1. 위 ZIP 파일의 압축을 풀고 `diffchecker.html`을 브라우저로 엽니다. 문서 비교는 브라우저 안에서 이루어지며, 편집기를 불러올 때는 인터넷 연결이 필요합니다.
-2. 왼쪽 **Before (Original)** 칸에 원본을, 오른쪽 **After (Modified)** 칸에 수정본을 붙여넣습니다. 한쪽을 편집할 때마다 차이가 바로 갱신됩니다.
-3. 왼쪽의 붉은색은 삭제된 내용, 오른쪽의 민트색은 추가된 내용입니다. 긴 문서에서는 도구 모음의 **⬆️ / ⬇️**로 이전·다음 변경 지점에 이동할 수 있습니다.
+1. Unzip the download and open `diffchecker.html` in your browser. The comparison runs in your browser. You’ll need an internet connection to load the editor.
+2. Paste the original text into **Before (Original)** on the left and the revised text into **After (Modified)** on the right. Edit either side to see the comparison update.
+3. Red marks deletions on the left, and mint green marks additions on the right. Use the **⬆️** and **⬇️** buttons in the toolbar to jump to the previous or next change.
 
-![측정 횟수를 five에서 ten으로, 측정 간격을 10초에서 5초로 바꾼 원본과 수정본의 비교 화면](docs/images/comparison.png)
+![Side-by-side comparison showing five readings changed to ten and the sampling interval reduced from 10 seconds to 5.](docs/images/comparison.png)
 
-원본의 표현을 다시 쓰고 싶다면 오른쪽 편집기 여백의 ▶ 버튼을 누르세요. 해당 변경 구간에 왼쪽 내용을 복사합니다.
+To restore the original wording for one change, click the **▶** arrow in the right editor’s margin. It copies that block from the left into the right.
 
-## LaTeX 원고에 변경 표시하기
+## Mark up a LaTeX manuscript
 
-1. **📂 Load File**을 열고 **Compare LaTeX files** 항목을 찾습니다. **Left (original)** 칸에서 원본을, **Right (modified)** 칸에서 수정본을 선택합니다. 불러오기 창 오른쪽 위의 ✖ 버튼을 눌러 편집기로 돌아갑니다. 이미 양쪽에 소스를 붙여넣었다면 다음 단계로 넘어갑니다.
-2. **LaTeX Diff**를 누릅니다. 새 탭의 텍스트 상자에 두 원고의 차이를 담은 LaTeX 소스가 나타납니다.
-3. 왼쪽 **Deletion color (left)** 메뉴에서 삭제색을, **Addition color (right)** 메뉴에서 추가색을 고릅니다. 선택한 두 색은 같은 브라우저에서 다음 파일을 비교하거나 결과 탭을 새로 열 때도 유지됩니다.
-4. **Copy source**로 소스를 복사하거나 **Download .tex**로 `diff.tex`를 받습니다. 원래 원고에 그림이나 참고문헌 파일이 있다면, 같은 프로젝트에서 `diff.tex`를 컴파일하세요.
+1. Click the folder button (**📂 Load File**) and find **Compare LaTeX files**. Choose your original `.tex` file under **Left (original)** and your revision under **Right (modified)**. Close the dialog with **✖**. If you’ve already pasted both versions into the editor, start with step 2.
+2. Click **LaTeX Diff**. A new tab opens with the combined LaTeX source in a text box.
+3. Choose **Deletion color (left)** and **Addition color (right)**. The app remembers both colors for other files and new result tabs in the same browser.
+4. Click **Copy source** to copy the LaTeX or **Download .tex** to save it as `diff.tex`. If your manuscript uses figures or bibliography files, compile `diff.tex` in the same project so LaTeX can find them.
 
-![LaTeX 결과 탭 위쪽의 삭제색·추가색 선택 메뉴와 복사·다운로드 버튼, 아래쪽의 변경 표시 소스](docs/images/latex-diff.png)
+![LaTeX result tab showing the deletion and addition color menus, the Download .tex and Copy source buttons, and the marked-up source.](docs/images/latex-diff.png)
 
-아래는 같은 예제를 PDF로 컴파일한 모습입니다. 측정 간격을 바꾼 자리에는 **10**과 **5**가 나란히 보입니다. 이전 값 10에는 붉은 배경과 취소선이, 새 값 5에는 파란 배경이 적용됩니다. 두 원고에 공통인 문장과 수식 기호는 원래 서식대로 표시됩니다.
+In the compiled example below, the sampling interval changes from 10 seconds to 5. The old value **10** has a red background and a strikethrough. The new value **5** has a blue background. Shared text and math symbols keep their original formatting.
 
-![컴파일한 센서 보정 문서에서 기존 값과 mean에는 붉은 배경과 취소선이, 새 값과 median에는 파란색 배경이 적용된 모습](docs/images/latex-pdf.png)
+![Compiled report with strikethrough on red backgrounds for “10” and “mean” and blue highlights for “5” and “median”.](docs/images/latex-pdf.png)
 
-내보낸 `diff.tex`에서 수정본의 내용은 오른쪽 원고와 같은 실제 줄 번호에 놓입니다. 예를 들어 수정본 10번째 줄의 측정 간격은 `diff.tex`에서도 10번째 줄에서 찾을 수 있습니다.
+The exported source preserves the revision’s line numbers. For example, the sampling interval appears on line 10 of both the right-hand source and `diff.tex`.
 
-## 비교 작업 저장하고 다시 열기
+## Save and reopen your work
 
-| 하고 싶은 일 | 사용 방법 |
+| To | How |
 | --- | --- |
-| 양쪽 내용을 함께 저장하기 | 메인 화면의 **💾 Save** 또는 **Ctrl+S**(Mac은 **⌘S**)를 누르면 원본과 수정본이 한 `.txt` 파일에 담깁니다. 새 이름으로 저장할 때는 **💾 As**를 사용하세요. |
-| 저장한 비교 이어서 보기 | **📂 Load File → Browse Device**에서 저장한 `.txt`를 열면 두 편집기가 복원됩니다. 일반 `.txt`를 열면 양쪽에 같은 내용이 채워져 바로 수정을 시작할 수 있습니다. |
-| 이전 작업 찾기 | **📂 Load File**에서 최근 파일은 **Recent History**, 브라우저에 임시 보관된 작업은 **Recovery Caches**에서 찾을 수 있습니다. |
-| 읽기 편하게 조정하기 | 도구 모음에서 글꼴과 글자 크기를 바꾸거나 🌙 버튼으로 다크 모드를 켜세요. 두 편집기 사이의 경계선을 끌면 너비도 조절됩니다. |
+| Save both versions together | Click **💾 Save** in the main editor or press **Ctrl+S** (**⌘S** on Mac). Both panes are saved in one `.txt` file. Use **💾 As** to choose a new filename. |
+| Resume a comparison | Open **📂 Load File → Browse Device** and choose the saved `.txt` file to restore both panes. Opening an ordinary `.txt` file puts the same text in both panes so you can start editing. |
+| Find earlier work | Open **📂 Load File**. **Recent History** lists recent files, and **Recovery Caches** lists work temporarily stored in your browser. |
+| Adjust the view | Choose a font and text size in the toolbar, or click **🌙** for dark mode. Drag the divider between the editors to adjust their widths. |
 
-**LaTeX 결과 탭이 열리지 않을 때**는 브라우저에서 이 페이지의 팝업을 허용한 뒤 **LaTeX Diff**를 다시 누르세요.
+If the LaTeX result tab doesn’t open, allow pop-ups for the page and click **LaTeX Diff** again.
 
-## 라이선스
+## License
 
 [GNU General Public License v3.0](LICENSE)
